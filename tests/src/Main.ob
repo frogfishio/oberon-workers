@@ -1,0 +1,104 @@
+MODULE Main;
+IMPORT W := Workers, P := Host.Process, C := Host.Console, F := Host.Files, H := Host;
+
+VAR left, right: W.Job;
+    raw, answer: ARRAY W.Limit+1 OF BYTE;
+    small: ARRAY 3 OF BYTE;
+
+PROCEDURE Emit(count: INTEGER);
+VAR sent, n: INTEGER;
+BEGIN
+  WHILE sent < count DO
+    ASSERT(C.WriteSome(1, raw, sent, count-sent, n) = 0);
+    ASSERT(n > 0); INC(sent, n)
+  END
+END Emit;
+
+(* Both child processes must be alive before either can pass this barrier. *)
+PROCEDURE Barrier(mine, peer: STRING);
+VAR f: F.Handle; until, rc: INTEGER;
+BEGIN
+  ASSERT(F.Create(f, mine) = 0); ASSERT(F.Close(f) = 0);
+  until := H.Monotonic()+5000000000;
+  REPEAT rc := F.OpenRead(f, peer) UNTIL (rc = 0) OR (H.Monotonic() >= until);
+  ASSERT(rc = 0); ASSERT(F.Close(f) = 0)
+END Barrier;
+
+PROCEDURE Child(mode: STRING): INTEGER;
+VAR status, count, n, i, x: INTEGER;
+BEGIN
+  IF mode = "fail" THEN status := 29
+  ELSIF mode = "stop" THEN
+    WHILE H.Monotonic() < 10000000000 DO END
+  ELSIF mode = "big" THEN Emit(LEN(raw))
+  ELSE
+    IF mode = "left" THEN Barrier("left", "right")
+    ELSIF mode = "right" THEN Barrier("right", "left") END;
+    REPEAT
+      status := C.ReadSome(raw, count, LEN(raw)-count, n);
+      INC(count, n)
+    UNTIL status # 0;
+    ASSERT((status = 1) & (count = W.Limit));
+    FOR i := 0 TO count-1 DO
+      x := raw[i];
+      IF mode = "right" THEN x := 255-x END;
+      raw[i] := x
+    END;
+    Emit(count); status := 0
+  END
+RETURN status
+END Child;
+
+PROCEDURE Finish(VAR job: W.Job; expected: INTEGER);
+VAR status, turns: INTEGER;
+BEGIN
+  REPEAT
+    status := W.Poll(job, 10); INC(turns)
+  UNTIL (status # W.Pending) OR (turns = 1000);
+  ASSERT((status = expected) & ~W.Active(job))
+END Finish;
+
+PROCEDURE Parent(program: STRING);
+VAR i, n, status, turns: INTEGER;
+BEGIN
+  ASSERT(W.Start(left, program, "left", raw, -1) = W.Invalid);
+  ASSERT(W.Start(left, program, "left", raw, LEN(raw)) = W.TooLarge);
+  ASSERT(W.Start(left, "./absent-worker", "", raw, 0) = W.Failed);
+  FOR i := 0 TO W.Limit-1 DO raw[i] := i MOD 256 END;
+  ASSERT(W.Start(left, program, "left", raw, W.Limit) = W.Ok);
+  ASSERT(W.Start(right, program, "right", raw, W.Limit) = W.Ok);
+  ASSERT(W.Start(left, program, "fail", raw, 0) = W.Busy);
+  ASSERT(W.Active(left) & W.Active(right));
+  raw[0] := 99;
+  REPEAT
+    status := W.Poll(left, 2); status := W.Poll(right, 2); INC(turns)
+  UNTIL (~W.Active(left) & ~W.Active(right)) OR (turns = 1000);
+  ASSERT((W.Status(left) = W.Ok) & (W.Status(right) = W.Ok));
+  n := 47; small[0] := 91;
+  ASSERT(W.Result(left, small, n) = W.NoSpace); ASSERT((n = 47) & (small[0] = 91));
+  ASSERT(W.Result(left, answer, n) = W.Ok); ASSERT(n = W.Limit);
+  FOR i := 0 TO n-1 DO ASSERT(answer[i] = i MOD 256) END;
+  ASSERT(W.Result(right, answer, n) = W.Ok); ASSERT(n = W.Limit);
+  FOR i := 0 TO n-1 DO ASSERT(answer[i] = 255 - i MOD 256) END;
+  ASSERT(W.Start(left, program, "big", raw, 0) = W.Ok); Finish(left, W.TooLarge);
+  ASSERT(W.Start(left, program, "stop", raw, 0) = W.Ok);
+  ASSERT(W.Poll(left, 0) = W.Pending); ASSERT(W.Cancel(left) = W.Ok); Finish(left, W.Cancelled);
+  FOR i := 1 TO 12 DO
+    ASSERT(W.Start(left, program, "fail", raw, 0) = W.Ok); Finish(left, W.Failed);
+    ASSERT(W.ExitCode(left) = 29)
+  END;
+  ASSERT(W.Start(left, program, "echo", raw, W.Limit) = W.Ok); Finish(left, W.Ok);
+  ASSERT(W.Result(left, answer, n) = W.Ok); ASSERT((n = W.Limit) & (answer[0] = 99))
+END Parent;
+
+PROCEDURE main(): INTEGER;
+VAR arg: STRING; status: INTEGER;
+BEGIN
+  IF P.ArgCount() = 2 THEN
+    ASSERT(P.Arg(1, arg) = 0); IF ~Serve(arg) THEN status := Child(arg) END
+  ELSE
+    ASSERT(P.Arg(0, arg) = 0); Parent(arg); Group(arg, "127.0.0.1"); Group(arg, "::1")
+  END
+RETURN status
+END main;
+END Main.

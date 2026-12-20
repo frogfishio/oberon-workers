@@ -1,0 +1,105 @@
+MODULE Main;
+IMPORT W := Workers, TCP := Net.TCP, IP := Net.IP, IO, S := Net.Status,
+       E := Host.Events, C := Host.Console;
+
+PROCEDURE WaitSocket(VAR events: E.Handle);
+VAR token, flags: INTEGER;
+BEGIN
+  ASSERT(S.FromHost(E.Wait(events, 3000, token, flags)) = IO.Ok);
+  ASSERT((token = 1) & (flags # 0))
+END WaitSocket;
+
+PROCEDURE Ready(VAR stream: TCP.Stream; interest: INTEGER);
+VAR events: E.Handle;
+BEGIN
+  ASSERT(S.FromHost(E.Create(events)) = IO.Ok);
+  ASSERT(TCP.Watch(events, stream, interest, 1) = IO.Ok);
+  WaitSocket(events);
+  ASSERT(S.FromHost(E.Close(events)) = IO.Ok)
+END Ready;
+
+PROCEDURE Serve(arg: STRING): BOOLEAN;
+VAR local: IP.Endpoint; listener: TCP.Listener; stream: TCP.Stream;
+    events: E.Handle; id, data: ARRAY 1 OF BYTE; n: INTEGER; serving: BOOLEAN;
+BEGIN
+  serving := IP.ParseEndpoint(arg, local);
+  IF serving THEN
+    ASSERT(C.ReadSome(id, 0, 1, n) = 0); ASSERT(n = 1);
+    ASSERT(W.ListenShared(listener, local, 16) = IO.Ok);
+    ASSERT(S.FromHost(E.Create(events)) = IO.Ok);
+    ASSERT(TCP.WatchListener(events, listener, 1) = IO.Ok);
+    REPEAT
+      WaitSocket(events);
+      ASSERT(TCP.Accept(listener, stream) = IO.Ok);
+      ASSERT(TCP.SetNoDelay(stream, TRUE) = IO.Ok);
+      Ready(stream, TCP.Readable);
+      ASSERT(TCP.ReadSome(stream, data, 0, 1, n) = IO.Ok); ASSERT(n = 1);
+      Ready(stream, TCP.Readable);
+      ASSERT(TCP.ReadSome(stream, raw, 0, 1, n) = IO.End);
+      ASSERT(TCP.WriteSome(stream, id, 0, 1, n) = IO.Ok); ASSERT(n = 1);
+      ASSERT(TCP.Close(stream) = IO.Ok)
+    UNTIL data[0] = 0;
+    ASSERT(S.FromHost(E.Close(events)) = IO.Ok);
+    ASSERT(TCP.CloseListener(listener) = IO.Ok)
+  END
+RETURN serving
+END Serve;
+
+PROCEDURE Launch(VAR job: W.Job; program: STRING; local: IP.Endpoint; id: INTEGER): INTEGER;
+VAR port, status, turns: INTEGER;
+BEGIN
+  raw[0] := id; port := -1;
+  ASSERT(W.Start(job, program, IP.FormatEndpoint(local), raw, 1) = W.Ok);
+  ASSERT(W.ListenerPort(job, port) = W.Pending); ASSERT(port = -1);
+  REPEAT
+    ASSERT(W.Poll(job, 20) = W.Pending);
+    status := W.ListenerPort(job, port); INC(turns)
+  UNTIL (status # W.Pending) OR (turns = 200);
+  ASSERT((status = W.Ok) & (port > 0));
+  ASSERT(W.Count(job) = -1)
+RETURN port
+END Launch;
+
+PROCEDURE Request(remote: IP.Endpoint; command: INTEGER): INTEGER;
+VAR stream: TCP.Stream; code, n: INTEGER; data: ARRAY 1 OF BYTE;
+BEGIN
+  code := TCP.Connect(stream, remote);
+  IF code = IO.WouldBlock THEN Ready(stream, TCP.Writable); code := TCP.Finish(stream) END;
+  ASSERT(code = IO.Ok);
+  data[0] := command;
+  ASSERT(TCP.WriteSome(stream, data, 0, 1, n) = IO.Ok); ASSERT(n = 1);
+  ASSERT(TCP.ShutdownWrite(stream) = IO.Ok);
+  Ready(stream, TCP.Readable);
+  ASSERT(TCP.ReadSome(stream, data, 0, 1, n) = IO.Ok); ASSERT(n = 1);
+  Ready(stream, TCP.Readable);
+  ASSERT(TCP.ReadSome(stream, raw, 0, 1, n) = IO.End);
+  ASSERT(TCP.Close(stream) = IO.Ok)
+RETURN data[0]
+END Request;
+
+PROCEDURE Group(program, host: STRING);
+VAR addr: IP.Address; local: IP.Endpoint; port, a, b, id, saved: INTEGER;
+    exclusive, other: TCP.Listener;
+BEGIN
+  ASSERT(IP.Parse(host, addr)); ASSERT(IP.MakeEndpoint(addr, 0, local));
+  ASSERT(W.ListenShared(other, local, 0) = IO.InvalidRange);
+  port := Launch(left, program, local, 1);
+  ASSERT(IP.MakeEndpoint(addr, port, local));
+  ASSERT(Launch(right, program, local, 2) = port);
+  ASSERT(TCP.Listen(exclusive, local, 16) = IO.Failed);
+  REPEAT
+    id := Request(local, 1);
+    IF id = 1 THEN INC(a) ELSE ASSERT(id = 2); INC(b) END
+  UNTIL ((a > 0) & (b > 0)) OR (a+b = 128);
+  ASSERT((a > 0) & (b > 0));
+  ASSERT(W.Cancel(left) = W.Ok); Finish(left, W.Cancelled);
+  saved := -1; ASSERT(W.ListenerPort(left, saved) = W.Cancelled); ASSERT(saved = -1);
+  ASSERT(Request(local, 1) = 2);
+  ASSERT(Request(local, 0) = 2); Finish(right, W.Ok);
+  ASSERT(W.Count(right) = 2);
+  ASSERT(W.ListenerPort(right, saved) = W.Failed); ASSERT(saved = -1);
+  ASSERT(TCP.Listen(exclusive, local, 16) = IO.Ok);
+  ASSERT(TCP.ListenShared(other, local, 16) = IO.Failed);
+  ASSERT(TCP.CloseListener(exclusive) = IO.Ok)
+END Group;
+END Main.

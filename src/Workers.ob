@@ -1,0 +1,171 @@
+MODULE Workers;
+IMPORT H := Host.Workers, E := Host.Events;
+
+CONST
+  Ok* = 0; Pending* = 1; Invalid* = 2; Busy* = 3; Failed* = 4;
+  Cancelled* = 5; TooLarge* = 6; NoSpace* = 7;
+  Limit* = 16384;
+  HostOk = 0; Again = 3; End = 1;
+
+TYPE Job* = RECORD
+  child, reader, writer: H.Handle; events: E.Handle;
+  sending, receiving, running, started: BOOLEAN;
+  result, exit, sent, count, used: INTEGER;
+  request: ARRAY Limit OF BYTE;
+  response: ARRAY Limit+1 OF BYTE
+END;
+
+PROCEDURE Fail(VAR job: Job; reason: INTEGER);
+BEGIN
+  IF job.result = Ok THEN job.result := reason END
+END Fail;
+
+PROCEDURE CloseInput(VAR job: Job);
+BEGIN
+  IF job.sending THEN
+    job.sending := FALSE;
+    IF H.Close(job.writer) # HostOk THEN Fail(job, Failed) END
+  END
+END CloseInput;
+
+PROCEDURE CloseOutput(VAR job: Job);
+BEGIN
+  IF job.receiving THEN
+    job.receiving := FALSE;
+    IF H.Close(job.reader) # HostOk THEN Fail(job, Failed) END
+  END
+END CloseOutput;
+
+PROCEDURE Stop(VAR job: Job);
+VAR ignored: INTEGER;
+BEGIN
+  CloseInput(job); CloseOutput(job);
+  IF job.running THEN ignored := H.Kill(job.child) END
+END Stop;
+
+PROCEDURE Active*(VAR job: Job): BOOLEAN;
+RETURN job.running OR job.receiving OR job.sending
+END Active;
+
+PROCEDURE Status*(VAR job: Job): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~job.started THEN status := Invalid
+  ELSIF Active(job) THEN status := Pending
+  ELSE status := job.result END
+RETURN status
+END Status;
+
+PROCEDURE Start*(VAR job: Job; program, argument: STRING;
+                 input: ARRAY OF BYTE; count: INTEGER): INTEGER;
+VAR status, i, rc: INTEGER;
+BEGIN
+  IF Active(job) THEN status := Busy
+  ELSIF (count < 0) OR (count > LEN(input)) THEN status := Invalid
+  ELSIF count > Limit THEN status := TooLarge
+  ELSIF E.Create(job.events) # HostOk THEN status := Failed
+  ELSIF H.Spawn(job.child, job.reader, job.writer, program, argument) # HostOk THEN
+    rc := E.Close(job.events); status := Failed
+  ELSE
+    job.started := TRUE; job.running := TRUE; job.receiving := TRUE; job.sending := TRUE;
+    job.count := count; job.sent := 0; job.used := 0; job.exit := -1; job.result := Ok;
+    FOR i := 0 TO count-1 DO job.request[i] := input[i] END;
+    IF count = 0 THEN CloseInput(job) END;
+    IF (E.Add(job.events, job.child, 1, 1) # HostOk) OR
+       (E.Add(job.events, job.reader, 1, 2) # HostOk) OR
+       (job.sending & (E.Add(job.events, job.writer, 2, 3) # HostOk)) THEN
+      Fail(job, Failed)
+    END;
+    IF job.result # Ok THEN Stop(job) END;
+    (* Ownership is committed on spawn. Poll even after setup failure. *)
+    status := Ok
+  END
+RETURN status
+END Start;
+
+PROCEDURE Cancel*(VAR job: Job): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Active(job) THEN status := Invalid
+  ELSE
+    Fail(job, Cancelled); Stop(job);
+    IF ~Active(job) THEN status := E.Close(job.events) END;
+    status := Ok
+  END
+RETURN status
+END Cancel;
+
+PROCEDURE Step(VAR job: Job);
+VAR rc, n: INTEGER;
+BEGIN
+  IF job.sending THEN
+    rc := H.WriteSome(job.writer, job.request, job.sent, job.count-job.sent, n);
+    IF rc = HostOk THEN
+      INC(job.sent, n);
+      IF job.sent = job.count THEN CloseInput(job) END
+    ELSIF rc # Again THEN Fail(job, Failed) END
+  END;
+  IF job.receiving THEN
+    rc := H.ReadSome(job.reader, job.response, job.used, Limit+1-job.used, n);
+    IF rc = HostOk THEN
+      INC(job.used, n);
+      IF job.used > Limit THEN Fail(job, TooLarge) END
+    ELSIF rc = End THEN CloseOutput(job)
+    ELSIF rc # Again THEN Fail(job, Failed) END
+  END;
+  IF job.running THEN
+    rc := H.Reap(job.child, job.exit);
+    IF rc = HostOk THEN
+      job.running := FALSE;
+      IF (job.exit # 0) OR job.sending THEN Fail(job, Failed) END
+    ELSIF rc # Again THEN Fail(job, Failed) END
+  END;
+  IF job.result # Ok THEN Stop(job) END
+END Step;
+
+PROCEDURE Poll*(VAR job: Job; timeoutMillis: INTEGER): INTEGER;
+VAR cookie, flags, rc, status: INTEGER;
+BEGIN
+  IF (timeoutMillis < 0) OR (timeoutMillis > 2147483647) THEN status := Invalid
+  ELSE
+    IF Active(job) THEN
+      rc := E.Wait(job.events, timeoutMillis, cookie, flags);
+      IF (rc # HostOk) & (rc # Again) THEN Fail(job, Failed) END;
+      Step(job);
+      IF ~Active(job) THEN
+        IF E.Close(job.events) # HostOk THEN Fail(job, Failed) END
+      END
+    END;
+    status := Status(job)
+  END
+RETURN status
+END Poll;
+
+PROCEDURE ExitCode*(VAR job: Job): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF ~job.started OR Active(job) THEN code := -1 ELSE code := job.exit END
+RETURN code
+END ExitCode;
+
+PROCEDURE Count*(VAR job: Job): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF Status(job) = Ok THEN n := job.used ELSE n := -1 END
+RETURN n
+END Count;
+
+PROCEDURE Result*(VAR job: Job; VAR dst: ARRAY OF BYTE; VAR written: INTEGER): INTEGER;
+VAR status, i: INTEGER;
+BEGIN
+  status := Status(job);
+  IF status = Ok THEN
+    IF job.used > LEN(dst) THEN status := NoSpace
+    ELSE
+      FOR i := 0 TO job.used-1 DO dst[i] := job.response[i] END;
+      written := job.used
+    END
+  END
+RETURN status
+END Result;
+END Workers.
