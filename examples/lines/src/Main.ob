@@ -1,0 +1,57 @@
+(* Count the lines of one large file, each worker in its own parts of it.
+
+     oberon run --member examples/lines -- FILE
+
+   A job is only the number of a part. The worker opens the file itself and goes to the part, so the file does not pass through the
+   pool. Every worker finds the name of the file in Workers.Argument. *)
+MODULE Main;
+IMPORT Workers, IO, Files := IO.Files, Console := IO.Console, Process, Text;
+
+CONST Size = 16777216; Most = 1000;   (* parts of 16 MiB, at most 16 GB *)
+
+VAR piece: ARRAY 65536 OF BYTE; jobs: ARRAY Most OF BYTES; results: ARRAY Most OF Workers.Result;
+
+(* In a worker: how many lines end in this part? *)
+PROCEDURE CountLines(job: BYTES; VAR answer: BYTES): INTEGER;
+VAR f: Files.File; part, rest, want, n, i, count, status: INTEGER;
+BEGIN
+  ASSERT(Workers.ToInt(job, part));
+  status := Files.OpenRead(f, Workers.Argument());
+  IF status = IO.Ok THEN status := Files.Seek(f, part * Size) END;
+  rest := Size;
+  WHILE (status = IO.Ok) & (rest > 0) DO
+    want := LEN(piece); IF want > rest THEN want := rest END;
+    status := Files.ReadSome(f, piece, 0, want, n);
+    FOR i := 0 TO n - 1 DO IF piece[i] = 10 THEN INC(count) END END;
+    DEC(rest, n)
+  END;
+  IF Files.Close(f) = IO.Ok THEN END;
+  IF status = IO.End THEN status := Workers.Ok END;   (* the last part is shorter *)
+  answer := Workers.FromInt(count)
+RETURN status
+END CountLines;
+
+PROCEDURE CountAll;
+VAR pool: Workers.Pool; o: Workers.Options; f: Files.File; size, parts, i, count, sum, status: INTEGER;
+BEGIN
+  Workers.Defaults(o);
+  ASSERT(Process.Argument(0, o.argument) = Process.Ok);
+  ASSERT(Files.OpenRead(f, o.argument) = IO.Ok); ASSERT(Files.Size(f, size) = IO.Ok); ASSERT(Files.Close(f) = IO.Ok);
+  parts := (size + Size - 1) DIV Size; ASSERT(parts <= Most);
+  FOR i := 0 TO parts - 1 DO jobs[i] := Workers.FromInt(i) END;
+  ASSERT(Workers.OpenWith(pool, 4, o) = Workers.Ok);
+  status := Workers.Run(pool, jobs, parts, results);
+  ASSERT(Workers.Close(pool) = Workers.Ok); ASSERT(status = Workers.Ok);
+  FOR i := 0 TO parts - 1 DO ASSERT(Workers.ToInt(results[i].answer, count)); INC(sum, count) END;
+  ASSERT(Console.PrintLine(Text.FromInt(sum) + " lines") = IO.Ok)
+END CountAll;
+
+PROCEDURE main(): INTEGER;
+VAR exit: INTEGER;
+BEGIN
+  IF ~Workers.Serve(CountLines) THEN
+    IF Process.ArgumentCount() = 1 THEN CountAll ELSE ASSERT(Console.PrintLine("Which file? Give one name.") = IO.Ok); exit := 2 END
+  END
+RETURN exit
+END main;
+END Main.

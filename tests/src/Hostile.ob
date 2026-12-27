@@ -1,0 +1,280 @@
+(* Workers and parents that break the protocol, frames split at every byte,
+   and the frame format itself. *)
+MODULE Hostile;
+IMPORT Pool := Workers, Frames := Workers.Frames, Kit, Jobs, Text,
+       C := Host.Console, H := Host.Workers, E := Host.Events;
+
+CONST Marker = "--oberon-pool-worker=";
+
+(* ---- The hostile worker: its role is the argument of the pool ---- *)
+
+PROCEDURE Out(data: ARRAY OF BYTE; from, count: INTEGER);
+VAR n: INTEGER;
+BEGIN
+  WHILE count > 0 DO ASSERT(C.WriteSome(1, data, from, count, n) = 0); INC(from, n); DEC(count, n) END
+END Out;
+
+PROCEDURE In(VAR data: ARRAY OF BYTE; count: INTEGER): BOOLEAN;
+VAR at, n, rc: INTEGER;
+BEGIN
+  WHILE (at < count) & (rc = 0) DO rc := C.ReadSome(data, at, count - at, n); INC(at, n) END
+RETURN at = count
+END In;
+
+PROCEDURE Frame(kind, id, code, length: INTEGER);
+VAR h: Frames.Header;
+BEGIN Frames.Put(h, kind, id, code, length); Out(h, 0, Frames.Size)
+END Frame;
+
+(* Say the correct answer, first `cut` bytes of it alone. *)
+PROCEDURE Split(id, cut: INTEGER);
+VAR h: Frames.Header; all: ARRAY Frames.Size + 3 OF BYTE; i: INTEGER;
+BEGIN
+  Frames.Put(h, Frames.Answer, id, 0, 3);
+  FOR i := 0 TO Frames.Size - 1 DO all[i] := h[i] END;
+  all[32] := 111; all[33] := 107; all[34] := cut;
+  Out(all, 0, cut); Kit.Pause(3); Out(all, cut, LEN(all) - cut)
+END Split;
+
+PROCEDURE Misbehave*(role: STRING): INTEGER;
+VAR h: Frames.Header; f: Frames.Frame; body: ARRAY 4096 OF BYTE; exit: INTEGER; more: BOOLEAN;
+BEGIN
+  IF role = "print-first" THEN Kit.Say("Welcome!")
+  ELSIF role = "old" THEN Frames.Put(h, Frames.Hello, 0, 0, 0); h[4] := 2; Out(h, 0, 32)
+  ELSIF role = "hello-body" THEN Frame(Frames.Hello, 0, 0, 1)
+  ELSIF role = "hello-id" THEN Frame(Frames.Hello, 1, 0, 0)
+  ELSIF role = "answer-first" THEN Frame(Frames.Answer, 0, 0, 0)
+  ELSIF role = "half-hello" THEN Frames.Put(h, Frames.Hello, 0, 0, 0); Out(h, 0, 31); exit := 9
+  ELSE Frame(Frames.Hello, 0, 0, 0)
+  END;
+  IF role = "deaf" THEN Kit.Pause(60000); exit := 9 END;
+  more := exit = 0;
+  IF role = "quits" THEN ASSERT(In(h, 32) & In(body, 1000)); Kit.Note("quits"); exit := 9; more := FALSE END;
+  WHILE more & In(h, 32) DO
+    ASSERT(Frames.Get(h, f) = Frames.Ok); ASSERT(f.kind = Frames.Job);
+    (* It stays, so that nothing but its answer can end it. *)
+    IF role = "early" THEN Frame(Frames.Answer, f.id, 0, 0); Kit.Pause(60000) END;
+    IF f.length <= LEN(body) THEN ASSERT(In(body, f.length)) END;
+    IF role = "split" THEN Split(f.id, body[0])
+    ELSIF role = "wrong-id" THEN Frame(Frames.Answer, f.id + 1, 0, 0)
+    ELSIF role = "too-long" THEN Frame(Frames.Answer, f.id, 0, 1001)
+    ELSIF role = "huge" THEN Frame(Frames.Answer, f.id, 0, 9223372036854775807)
+    ELSIF role = "negative" THEN Frame(Frames.Answer, f.id, 0, -1)
+    ELSIF role = "job-back" THEN Frame(Frames.Job, f.id, 0, 0)
+    ELSIF role = "hello-again" THEN Frame(Frames.Hello, f.id, 0, 0)
+    ELSIF role = "short-too-long" THEN Frame(Frames.TooLong, f.id, 1000, 0)
+    ELSIF role = "new-version" THEN Frames.Put(h, Frames.Answer, f.id, 0, 0); h[4] := 2; Out(h, 0, 32)
+    ELSIF role = "reserved" THEN Frames.Put(h, Frames.Answer, f.id, 0, 0); h[7] := 1; Out(h, 0, 32)
+    ELSIF role = "noise" THEN body[0] := 7; Out(body, 0, 1)
+    ELSIF role = "extra" THEN
+      (* An answer and one byte more, in one write. *)
+      Frames.Put(h, Frames.Answer, f.id, 0, 0); body[32] := 1;
+      FOR exit := 0 TO 31 DO body[exit] := h[exit] END;
+      Out(body, 0, 33); exit := 0
+    ELSIF role = "half-header" THEN Frames.Put(h, Frames.Answer, f.id, 0, 0); Out(h, 0, 31); exit := 9; more := FALSE
+    ELSIF role = "half-body" THEN Frame(Frames.Answer, f.id, 0, 100); Out(body, 0, 99); exit := 9; more := FALSE
+    ELSIF role = "last-words" THEN Frame(Frames.Answer, f.id, 0, 100); Out(body, 0, 100); exit := 9; more := FALSE
+    END
+  END;
+  (* It does not go by itself, so that the pool always has to end it. *)
+  IF (exit = 0) & (role # "split") THEN Kit.Pause(60000) END
+RETURN exit
+END Misbehave;
+
+(* ---- The tests ---- *)
+
+(* Two jobs in a pool of one such worker. *)
+PROCEDURE Both(role: STRING; status, code: INTEGER);
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; id, i: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := "hostile " + role; o.answerBytes := 1000; o.startLimit := 20000; o.timeLimit := 20000; o.restarts := 1;
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+  FOR i := 0 TO 1 DO ASSERT(Pool.Submit(p, Jobs.Ask("=", "x"), id) = Pool.Ok) END;
+  FOR i := 0 TO 1 DO
+    ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.job = i);
+    IF r.status # status THEN Kit.Say(role + " gave " + Pool.Explain(r)) END;
+    ASSERT(r.status = status);   (* the verdict on this worker *)
+    ASSERT(r.code = code)
+  END;
+  ASSERT(Pool.Next(p, r) = Pool.Empty);
+  ASSERT(Pool.Close(p) = Pool.Ok);
+  ASSERT(Kit.Kids() = 0)
+END Both;
+
+PROCEDURE Roles;
+BEGIN
+  Both("print-first", Pool.NoWorkers, 0); Both("old", Pool.NoWorkers, 0); Both("hello-body", Pool.NoWorkers, 0);
+  Both("hello-id", Pool.NoWorkers, 0); Both("answer-first", Pool.NoWorkers, 0); Both("half-hello", Pool.NoWorkers, 0);
+  Both("wrong-id", Pool.Corrupt, 0); Both("too-long", Pool.Corrupt, 0); Both("huge", Pool.Corrupt, 0);
+  Both("negative", Pool.Corrupt, 0); Both("job-back", Pool.Corrupt, 0); Both("hello-again", Pool.Corrupt, 0);
+  Both("short-too-long", Pool.Corrupt, 0); Both("new-version", Pool.Corrupt, 0); Both("reserved", Pool.Corrupt, 0);
+  Both("noise", Pool.Printed, 0);
+  Both("half-header", Pool.Lost, 9); Both("half-body", Pool.Lost, 9)
+END Roles;
+
+(* A whole answer counts, although the worker died right after it. *)
+PROCEDURE LastWords;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; id, i: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := "hostile last-words"; o.answerBytes := 1000;
+  FOR i := 1 TO 10 DO
+    ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+    ASSERT(Pool.Submit(p, Jobs.Ask("=", "x"), id) = Pool.Ok);
+    ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.status = Pool.Ok) & (LEN(r.answer) = 100));
+    ASSERT(Pool.Close(p) = Pool.Ok)
+  END
+END LastWords;
+
+(* The answer is good, but the byte after it is not: the worker is replaced. *)
+PROCEDURE Extra;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; id: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := "hostile extra";
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+  ASSERT(Pool.Submit(p, Jobs.Ask("=", "x"), id) = Pool.Ok);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.status = Pool.Ok);
+  ASSERT(Pool.Next(p, r) = Pool.Empty);
+  WHILE Kit.Kids() > 0 DO ASSERT(Pool.Take(p, Pool.InOrder, 0, r) = Pool.Empty) END;
+  ASSERT(Pool.Submit(p, Jobs.Ask("=", "x"), id) = Pool.Ok);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.status = Pool.Ok);
+  ASSERT(Pool.Close(p) = Pool.Ok)
+END Extra;
+
+(* An answer before the whole job was sent. *)
+PROCEDURE Early;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; id: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := "hostile early"; o.timeLimit := 60000;
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+  ASSERT(Pool.Submit(p, Jobs.Pattern(5000000), id) = Pool.Ok);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.status = Pool.Corrupt);
+  ASSERT(Pool.Close(p) = Pool.Ok)
+END Early;
+
+(* The work prints. Its job says so, and the others are fine. *)
+PROCEDURE Printing;
+VAR p: Pool.Pool; r: Pool.Result; id, i: INTEGER;
+BEGIN
+  ASSERT(Pool.Open(p, 2) = Pool.Ok);
+  FOR i := 0 TO 8 DO
+    IF i MOD 3 = 1 THEN ASSERT(Pool.Submit(p, Jobs.Ask("p", ""), id) = Pool.Ok)
+    ELSE ASSERT(Pool.Submit(p, Jobs.Ask("=", "fine"), id) = Pool.Ok) END
+  END;
+  FOR i := 0 TO 8 DO
+    ASSERT(Pool.Next(p, r) = Pool.Ok);
+    IF i MOD 3 = 1 THEN ASSERT(r.status = Pool.Printed)
+    ELSE ASSERT((r.status = Pool.Ok) & (r.answer = Text.Encode("fine"))) END
+  END;
+  ASSERT(Pool.Close(p) = Pool.Ok);
+  ASSERT(Kit.Kids() = 0)
+END Printing;
+
+(* Answers cut in two at every place. *)
+PROCEDURE SplitAnswers;
+VAR p: Pool.Pool; o: Pool.Options; jobs: ARRAY 36 OF BYTES; results: ARRAY 36 OF Pool.Result;
+    one: ARRAY 1 OF BYTE; i: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := "hostile split";
+  FOR i := 0 TO 35 DO one[0] := i; jobs[i] := BYTES(one) END;
+  ASSERT(Pool.OpenWith(p, 3, o) = Pool.Ok);
+  ASSERT(Pool.Run(p, jobs, 36, results) = Pool.Ok);
+  FOR i := 0 TO 35 DO ASSERT(results[i].answer = BYTES("ok"::bytes) + jobs[i]) END;
+  ASSERT(Pool.Close(p) = Pool.Ok)
+END SplitAnswers;
+
+(* ---- The library's own worker, held by this test instead of a pool ---- *)
+
+PROCEDURE Push(VAR pipe: H.Handle; data: ARRAY OF BYTE; from, count: INTEGER);
+VAR n, rc: INTEGER;
+BEGIN
+  (* 5: it is gone already. What it said then decides. *)
+  rc := H.WriteSome(pipe, data, from, count, n);
+  ASSERT((rc = 0) & (n = count) OR (rc = 5))
+END Push;
+
+(* Read until the end or so many bytes. *)
+PROCEDURE Pull(VAR set: E.Handle; VAR pipe: H.Handle; VAR data: ARRAY OF BYTE; count: INTEGER): INTEGER;
+VAR at, n, rc, cookie, flags: INTEGER;
+BEGIN
+  WHILE (rc # 1) & (at < count) DO
+    ASSERT(E.Wait(set, 60000, cookie, flags) = 0);
+    rc := H.ReadSome(pipe, data, at, count - at, n); ASSERT((rc = 0) OR (rc = 1) OR (rc = 3)); INC(at, n)
+  END
+RETURN at
+END Pull;
+
+(* A job cut at `cut`, then a frame damaged in byte `bad`, or the end of the
+   input after `cut` bytes when bad < 0. *)
+PROCEDURE Parent(cut, bad: INTEGER);
+VAR child, output, input: H.Handle; set: E.Handle; h: Frames.Header; f: Frames.Frame;
+    data: ARRAY 100 OF BYTE; i, rc, code, cookie, flags: INTEGER;
+BEGIN
+  ASSERT(E.Create(set) = 0);
+  ASSERT(H.Spawn(child, output, input, Kit.Program(), Marker) = 0);
+  ASSERT(E.Add(set, output, 1, 1) = 0);
+  ASSERT(Pull(set, output, h, 32) = 32); ASSERT(Frames.Get(h, f) = Frames.Ok); ASSERT(f.kind = Frames.Hello);
+  Frames.Put(h, Frames.Job, 5, 1000, 3);
+  FOR i := 0 TO 31 DO data[i] := h[i] END;
+  data[32] := 61; data[33] := 104; data[34] := 105;
+  Push(input, data, 0, cut);
+  IF bad >= 0 THEN
+    Kit.Pause(2); Push(input, data, cut, 35 - cut);
+    ASSERT(Pull(set, output, h, 32) = 32); ASSERT(Frames.Get(h, f) = Frames.Ok);   (* its answer *)
+    ASSERT((f.kind = Frames.Answer) & (f.id = 5) & (f.code = 0) & (f.length = 2));
+    ASSERT(Pull(set, output, h, 2) = 2); ASSERT((h[0] = 104) & (h[1] = 105));
+    data[bad] := 255 - data[bad]; Push(input, data, 0, 35)
+  ELSE ASSERT(H.Close(input) = 0)
+  END;
+  (* It ends by itself without another word, in both cases. *)
+  ASSERT(Pull(set, output, h, 32) = 0);
+  IF bad >= 0 THEN ASSERT(H.Close(input) = 0) END;
+  ASSERT(H.Close(output) = 0); ASSERT(E.Add(set, child, 1, 2) = 0);
+  (* On a Mac the event can come a moment before the process can be collected. *)
+  REPEAT ASSERT(E.Wait(set, 60000, cookie, flags) = 0); rc := H.Reap(child, code) UNTIL rc # 3;
+  ASSERT((rc = 0) & (code = 0));
+  ASSERT(E.Close(set) = 0)
+END Parent;
+
+PROCEDURE Parents;
+VAR cut: INTEGER;
+BEGIN
+  FOR cut := 1 TO 34 DO Parent(cut, cut MOD 8) END;                 (* the marks, version, kind, zeros *)
+  Parent(32, 24);                                                   (* a negative length *)
+  FOR cut := 0 TO 34 BY 2 DO Parent(cut, -1) END
+END Parents;
+
+(* Every damaged byte of the first eight is refused, and nothing traps. *)
+PROCEDURE Format;
+VAR h, g: Frames.Header; f: Frames.Frame; i, b, status: INTEGER;
+BEGIN
+  Frames.Put(h, Frames.Answer, 1, -2, 3);
+  ASSERT(Frames.Get(h, f) = Frames.Ok);
+  ASSERT((f.kind = Frames.Answer) & (f.id = 1) & (f.code = -2) & (f.length = 3));
+  ASSERT((h[0] = 245) & (h[1] = 79) & (h[2] = 87) & (h[3] = 80) & (h[4] = 1) & (h[5] = 3));
+  ASSERT((h[15] = 1) & (h[16] = 255) & (h[23] = 254) & (h[24] = 0) & (h[31] = 3));
+  FOR i := 0 TO 31 DO
+    FOR b := 0 TO 255 DO
+      g := h; g[i] := b; f.id := 99; status := Frames.Get(g, f);
+      IF status # Frames.Ok THEN ASSERT(f.id = 99) END;
+      IF (i < 4) & (b # h[i]) THEN ASSERT(status = Frames.Foreign); ASSERT(~Frames.Begins(g, i + 1)); ASSERT(Frames.Begins(g, i))
+      ELSIF (i = 4) & (b # 1) THEN ASSERT(status = Frames.WrongVersion)
+      ELSIF i = 5 THEN ASSERT((status = Frames.Ok) = (b >= 1) & (b <= 4))
+      ELSIF (i = 6) OR (i = 7) THEN ASSERT((status = Frames.Ok) = (b = 0))
+      ELSIF (i = 8) OR (i = 24) THEN ASSERT((status = Frames.Ok) = (b < 128))
+      ELSE ASSERT(status = Frames.Ok) END
+    END
+  END
+END Format;
+
+PROCEDURE All*;
+BEGIN
+  Format; Kit.Died("Format", 0);
+  Roles; Kit.Died("Roles", 30);
+  LastWords; Kit.Died("LastWords", 0);
+  Extra; Kit.Died("Extra", 2);
+  Early; Kit.Died("Early", 1);
+  Printing; Kit.Died("Printing", 3);
+  SplitAnswers; Kit.Died("SplitAnswers", 0);
+  Parents; Kit.Died("Parents", 0)
+END All;
+END Hostile.

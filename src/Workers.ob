@@ -1,0 +1,1122 @@
+(*! Do you have much work that divides into independent parts, and want to use all cores? This is the module. Do you want to wait for many
+    connections or timers at once? That is @oberon/async, not this. To run another program once, take Process.Children of the
+    standard library. *)
+(** A pool of worker processes. Each takes job after job, so many independent jobs run at the same time on all cores. A job and its
+    answer are BYTES. If a job fails, even with a trap, the other jobs go on, and its result says what happened.
+
+    The workers are copies of your own program. So `main` must call Serve before it does or prints anything else:
+
+        IF ~Workers.Serve(Work) THEN
+          (* the program itself: Open, then Run or Submit and Next, then Close *)
+        END
+
+    A pool has no thread behind it: it hands out jobs and collects answers only while one of its calls runs. Workers share no memory with
+    your program or with each other. Calls that return an INTEGER return Ok or another status from here; Describe puts it into words.
+    Always Close a pool. Linux and macOS. *)
+MODULE Workers;
+IMPORT Frames := Workers.Frames, H := Host.Workers, E := Host.Events, C := Host.Console,
+       Host, Process, IO, Files := IO.Files, Directories := IO.Directories, Bytes,
+       Managed := Bytes.Managed, Text;
+
+CONST
+  (* Shared by calls and results. *)
+  (** Done. In a Result: `answer` is the answer. *)
+  Ok* = 0;
+  (** From Take: no result yet within the time you gave. From TakeJob: the job has no result yet. *)
+  Pending* = 1;
+  (** An argument or option is out of range. *)
+  Invalid* = 2;
+  (** From Open and OpenWith: this pool is already open. From Run: the pool still holds jobs. *)
+  Busy* = 3;
+  (** In a Result: your work returned a status other than 0. It is in `code`, and `answer` is what the work left there. *)
+  Failed* = 4;
+  (** In a Result: you cancelled the job. *)
+  Cancelled* = 5;
+  (** From Submit and Run: a job has more bytes than the option `jobBytes`. *)
+  TooLarge* = 6;
+  (** From Run: the array of results is shorter than the number of jobs. *)
+  NoSpace* = 7;
+  (** From Submit: the pool holds as many jobs as the option `jobs` allows. Take a result, then submit again. *)
+  Full* = 8;
+  (** The pool is not open. *)
+  Closed* = 9;
+  (** From Next, NextFinished and Take: you have taken the result of every job. *)
+  Empty* = 10;
+  (** In a Result: the worker ended during the job, by a trap, an exit or a signal. `code` is its exit code, or 256 + the signal, or 512
+      if the system did not say. The job does not run again unless the option `retries` allows it. *)
+  Lost* = 11;
+  (** In a Result: the job took longer than the option `timeLimit`, and its worker was ended. *)
+  TimedOut* = 12;
+  (** In a Result: the worker wrote a damaged answer to standard output. If your work printed something, it is Printed instead. *)
+  Corrupt* = 13;
+  (** In a Result: the answer has more bytes than the option `answerBytes`. Its size is in `code`. *)
+  AnswerTooLarge* = 14;
+  (** In a Result: no worker became ready. Nearly always `main` did not call Serve first. *)
+  NoWorkers* = 15;
+  (** From Cancel: the job already has its result, and keeps it. *)
+  Finished* = 16;
+  (** From Cancel and TakeJob: the pool holds no job with this identity. *)
+  Unknown* = 17;
+  (** From Open and OpenWith: this program is itself a worker, and a worker cannot open a pool. *)
+  InWorker* = 18;
+  (** From Open and OpenWith: the worker program was not found, cannot be started, or holds no pool. Give its path in the option
+      `program`. *)
+  CannotStart* = 19;
+  (** The system refused memory or another resource that the pool needs. Close the pool if it is open. *)
+  HostFailed* = 20;
+  (** In a Result: the work printed something, or wrote other bytes to standard output that cannot begin an answer. Standard output
+      belongs to the pool; print to standard error instead. *)
+  Printed* = 21;
+
+  (** For Take: results in the order in which you gave the jobs. *)
+  InOrder* = -101;
+  (** For Take: whichever job finishes next. *)
+  AsFinished* = -102;
+  (** No limit, wherever a number of milliseconds may be Forever. *)
+  Forever* = -1;
+  (** The most workers of one pool. *)
+  MaxWorkers* = 64;   (* LIMITS.md#workers-of-a-pool *)
+  (** The largest number of milliseconds that a call or option takes, about 24 days. *)
+  MaxMillis* = 2147483647;   (* LIMITS.md#longest-wait *)
+
+  Marker = "--oberon-pool-worker=";
+  Small = 4096;   (* A body up to this size goes with its header in one write: copying it costs less than a second write. *)
+  HostOk = 0; Again = 3;
+
+  (* A job is Waiting, Running or Done. *)
+  Waiting = 0; Running = 1; Done = 2;
+  (* The three chains of a job: every job in the order given; the queue of its state, which holds the jobs that wait, or the finished ones
+     as they finished; and the jobs whose numbers are equal MOD Rows, to find one by its number. *)
+  Given = 0; Stage = 1; Row = 2;
+  Rows = 1024;   (* LIMITS.md#rows-of-jobs *)
+
+  (* A worker. Leaving lasts until the system has collected the process. *)
+  Absent = 0; Starting = 1; Idle = 2; Working = 3; Leaving = 4;
+  Asked = 0; Terminated = 1; Killed = 2;   (* how far Leaving has gone *)
+  Child = 1; Reader = 2; Writer = 3;       (* event cookies, plus 4 per worker *)
+
+TYPE
+  (** Names a pool. A new variable names none, until Open. A copy names the same pool, and after Close all copies are closed. *)
+  Pool* = RECORD id: INTEGER END;
+
+  (** Your procedure that does one job. It runs in a worker. Put the result into `answer` and return 0. Any other number makes the job
+      Failed, and `answer` can then hold a message.
+      It must not print to standard output, because that belongs to the pool; standard error is free. Module variables keep their values
+      from job to job in the same worker, but no job can know which worker it gets. *)
+  Work* = PROCEDURE (job: BYTES; VAR answer: BYTES): INTEGER;
+
+  (** How a pool works. Call Defaults, change what you need, then OpenWith. The defaults are in brackets.
+
+      `program`: path of the worker program, not looked up in PATH; it must call Serve too [`""`, a copy of this program].
+      `argument`: a text that every worker can read with Argument, without `0X`. Other users of the computer can see it [`""`].
+      `jobs`: the most jobs given and not yet taken, 1 or more [1000].
+      `jobBytes`, `answerBytes`: the most bytes of a job and of an answer, 0 or more [64 MiB].
+      `timeLimit`: milliseconds for one job, from handing it over until the whole answer is here, 1 or more, or Forever [Forever].
+      `startLimit`: milliseconds until a new worker must have called Serve, 1 or more, or Forever [30000].
+      `grace`: milliseconds between the steps that end a worker: the end of its input, then Terminate, then Kill [1000].
+      `retries`: how often a job runs again after its worker was lost. Only for jobs that may run twice [0].
+      `restarts`: how many new workers in a row the pool still starts after one that ended without a job [5]. *)
+  Options* = RECORD
+    program*: STRING;        (* "" starts copies of this program *)
+    argument*: STRING;       (* what every worker can read with Argument *)
+    jobs*: INTEGER;          (* jobs given and not yet taken *)
+    jobBytes*, answerBytes*: INTEGER;
+    timeLimit*: INTEGER;     (* milliseconds for one job, or Forever *)
+    startLimit*: INTEGER;    (* milliseconds until a worker must call Serve, or Forever *)
+    grace*: INTEGER;         (* milliseconds between asking, Terminate and Kill *)
+    retries*: INTEGER;       (* how often a lost job runs again *)
+    restarts*: INTEGER       (* new workers in a row after ones that ended without a job *)
+  END;
+
+  (** What became of a job.
+
+      `job`: its identity, as Submit gave it.
+      `status`: Ok, Failed, Lost, TimedOut, Cancelled, Printed, Corrupt, AnswerTooLarge or NoWorkers.
+      `code`: with Failed the status of your work, with Lost how the worker ended, with AnswerTooLarge the size; otherwise 0.
+      `answer`: with Ok the answer, with Failed what the work left there; otherwise empty. *)
+  Result* = RECORD
+    job*: INTEGER;           (* the identity that Submit gave *)
+    status*: INTEGER;
+    code*: INTEGER;          (* Failed: the status of the work. Lost: how the
+                                worker ended. AnswerTooLarge: the size. *)
+    answer*: BYTES
+  END;
+
+  Job = POINTER TO JobNode;
+  JobNode = RECORD
+    state, tries: INTEGER; payload: BYTES; result: Result;
+    next, prev: ARRAY 3 OF Job   (* LIMITS.md#rows-of-jobs *)
+  END;
+  List = RECORD first, last: Job; count: INTEGER END;
+
+  (* Bytes that arrive in pieces. Each part is at least twice as long as the
+     next, so joining them copies no byte more than a few times. *)
+  Parts = RECORD part: ARRAY 40 OF BYTES; count, length: INTEGER END;   (* LIMITS.md#pieces-of-a-message *)
+
+  Block = ARRAY 65536 OF BYTE;   (* LIMITS.md#blocks *)
+  (* What has come and is not BYTES yet, and what goes next. *)
+  Buffers = POINTER TO RECORD in, out: Block END;
+
+  (* A message of more than one block on its way out. Oberon can copy a whole BYTES into an array, but cannot cut a piece out of it nor
+     write it to a pipe. So the body is copied into the smallest of these that it fits in, and written from there. An array has a fixed
+     length, hence the steps; the part that is not used costs addresses, and memory only when the heap clears a record for its next use. *)
+  Store = POINTER TO StoreNode; StoreNode = RECORD END;
+  Store1 = POINTER TO RECORD (StoreNode) data: ARRAY 262144 OF BYTE END;   (* LIMITS.md#large-jobs *)
+  Store2 = POINTER TO RECORD (StoreNode) data: ARRAY 1048576 OF BYTE END;   (* LIMITS.md#large-jobs *)
+  Store3 = POINTER TO RECORD (StoreNode) data: ARRAY 4194304 OF BYTE END;   (* LIMITS.md#large-jobs *)
+  Store4 = POINTER TO RECORD (StoreNode) data: ARRAY 16777216 OF BYTE END;   (* LIMITS.md#large-jobs *)
+  Store5 = POINTER TO RECORD (StoreNode) data: ARRAY 67108864 OF BYTE END;   (* LIMITS.md#large-jobs *)
+  Store6 = POINTER TO RECORD (StoreNode) data: ARRAY 268435456 OF BYTE END;   (* LIMITS.md#large-jobs *)
+
+  Worker = RECORD
+    child, reader, writer: H.Handle;
+    state, stage, verdict: INTEGER;
+    open, watched: BOOLEAN;                (* both pipes; the writer is in the event set *)
+    until: INTEGER;                        (* deadline in nanoseconds, 0 for none *)
+    again: INTEGER;                        (* when to try once more to collect it, or 0 *)
+    job: Job;
+    io: Buffers; store: Store;
+    (* On its way out: `sent` of `total` bytes are gone. io.out holds `filled` of them, up to `at` they are sent. *)
+    out: Frames.Header; sent, total, at, filled: INTEGER;
+    (* On its way in: `got` bytes of the header, then io.in holds `have` bytes that are not in `body` yet. *)
+    got, have: INTEGER; head: Frames.Header; frame: Frames.Frame; body: Parts
+  END;
+
+  State = POINTER TO StateNode;
+  StateNode = RECORD
+    id, workers, last, barren: INTEGER; broken: BOOLEAN;
+    options: Options; program: STRING; events: E.Handle;
+    given, waiting, done: List;
+    rows: ARRAY Rows OF List;
+    crew: ARRAY MaxWorkers OF Worker;
+    next: State
+  END;
+
+(* Only this list owns pools. A Pool value carries an identity that is never
+   given out again. *)
+VAR pools: State; lastPool: INTEGER;
+    inbox, outbox, cut: Block; slice: ARRAY 8192 OF BYTE;   (* LIMITS.md#pieces-of-a-message *)
+
+(* ---- Chains of jobs ---- *)
+
+PROCEDURE Append(VAR list: List; k: INTEGER; job: Job);
+BEGIN
+  job.next[k] := NIL; job.prev[k] := list.last;
+  IF list.last = NIL THEN list.first := job ELSE list.last.next[k] := job END;
+  list.last := job; INC(list.count)
+END Append;
+
+PROCEDURE Prepend(VAR list: List; k: INTEGER; job: Job);
+BEGIN
+  job.prev[k] := NIL; job.next[k] := list.first;
+  IF list.first = NIL THEN list.last := job ELSE list.first.prev[k] := job END;
+  list.first := job; INC(list.count)
+END Prepend;
+
+PROCEDURE Remove(VAR list: List; k: INTEGER; job: Job);
+BEGIN
+  IF job.prev[k] = NIL THEN list.first := job.next[k] ELSE job.prev[k].next[k] := job.next[k] END;
+  IF job.next[k] = NIL THEN list.last := job.prev[k] ELSE job.next[k].prev[k] := job.prev[k] END;
+  job.next[k] := NIL; job.prev[k] := NIL; DEC(list.count)
+END Remove;
+
+PROCEDURE Finish(s: State; job: Job; status, code: INTEGER);
+BEGIN
+  IF job.state = Waiting THEN Remove(s.waiting, Stage, job) END;
+  job.state := Done; job.result.status := status; job.result.code := code;
+  Append(s.done, Stage, job)
+END Finish;
+
+(* ---- One worker ---- *)
+
+(* Hand over the only reference, so that appending grows it in place. *)
+PROCEDURE Give(VAR data: BYTES): BYTES;
+VAR held, none: BYTES;
+BEGIN held := data; data := none
+RETURN held
+END Give;
+
+PROCEDURE Join(VAR p: Parts);
+VAR last: BYTES;
+BEGIN
+  DEC(p.count); last := Give(p.part[p.count]);
+  p.part[p.count - 1] := Give(p.part[p.count - 1]) + last
+END Join;
+
+PROCEDURE Add(VAR p: Parts; piece: BYTES);
+BEGIN
+  p.part[p.count] := piece; INC(p.count); INC(p.length, LEN(piece));
+  WHILE (p.count > 1) & (LEN(p.part[p.count - 2]) < 2 * LEN(p.part[p.count - 1])) DO Join(p) END   (* LIMITS.md#pieces-of-a-message *)
+END Add;
+
+(* Add the first `count` bytes of `data`. BYTES(array) takes a whole array only, and Managed.Freeze copies a part a hundred times
+   slower. So a part goes in slices, and only the rest, at most 8191 bytes, that way. Smaller slices would leave less of a rest, but
+   there would be more of them to join. The loop is fast because it goes from one module variable to
+   another; with Oberon 1.2.0 and 1.3.0 it takes twenty times as long from or to a parameter. When that is no longer so, or
+   Managed.Freeze is fast, one call of Freeze can replace all but the first line. *)
+PROCEDURE Gather(VAR data: Block; count: INTEGER; VAR p: Parts);
+VAR i: INTEGER; rest: Bytes.Range; piece: BYTES;
+BEGIN
+  IF count = LEN(data) THEN Add(p, BYTES(data))
+  ELSE
+    IF count >= LEN(slice) THEN cut := data END;
+    WHILE rest.start <= count - LEN(slice) DO
+      FOR i := 0 TO LEN(slice) - 1 DO slice[i] := cut[rest.start + i] END;
+      Add(p, BYTES(slice)); INC(rest.start, LEN(slice))
+    END;
+    rest.count := count - rest.start;
+    IF rest.count > 0 THEN
+      ASSERT(Managed.FreezeRange(data, count, rest, piece) = Managed.Ok); Add(p, piece)
+    END
+  END
+END Gather;
+
+(* All of it, and leave nothing. *)
+PROCEDURE Whole(VAR p: Parts): BYTES;
+VAR all: BYTES;
+BEGIN
+  WHILE p.count > 1 DO Join(p) END;
+  IF p.count = 1 THEN all := Give(p.part[0]) END;
+  p.count := 0; p.length := 0
+RETURN all
+END Whole;
+
+(* A deadline so many milliseconds from now. 0 means there is none. *)
+PROCEDURE After(millis: INTEGER): INTEGER;
+VAR at: INTEGER;
+BEGIN
+  IF millis # Forever THEN at := Host.Monotonic() + millis * 1000000 + 1 END
+RETURN at
+END After;
+
+PROCEDURE Discard(VAR store: Store);
+BEGIN FREE(store); store := NIL
+END Discard;
+
+PROCEDURE ClosePipes(VAR w: Worker);
+VAR ignored: INTEGER;
+BEGIN
+  Discard(w.store);
+  IF w.open THEN
+    (* Closing also ends the watch. *)
+    ignored := H.Close(w.writer); ignored := H.Close(w.reader);
+    w.open := FALSE; w.watched := FALSE
+  END
+END ClosePipes;
+
+(* End a worker. The verdict on its job is published once the process is
+   gone, so nothing of a reported job still runs. *)
+PROCEDURE Leave(s: State; VAR w: Worker; verdict, stage: INTEGER);
+VAR ignored: INTEGER;
+BEGIN
+  ClosePipes(w);
+  w.state := Leaving; w.verdict := verdict; w.stage := stage;
+  w.until := After(s.options.grace);
+  IF stage = Terminated THEN ignored := H.Terminate(w.child) END
+END Leave;
+
+(* The worker did not go in time. *)
+PROCEDURE Insist(s: State; VAR w: Worker);
+VAR ignored: INTEGER;
+BEGIN
+  IF w.stage = Asked THEN
+    w.stage := Terminated; ignored := H.Terminate(w.child); w.until := After(s.options.grace)
+  ELSE w.stage := Killed; ignored := H.Kill(w.child); w.until := 0
+  END
+END Insist;
+
+(* A copy of a body of more than one block. NIL if it is smaller, longer than the largest store, or there is no memory for it: then
+   Fill does the work, block by block. *)
+PROCEDURE Stored(body: BYTES): Store;
+VAR store: Store; a: Store1; b: Store2; c: Store3; d: Store4; e: Store5; f: Store6; n: INTEGER;
+BEGIN
+  n := LEN(body);
+  IF n <= LEN(inbox) THEN (* Fill is enough *)
+  ELSIF n <= 262144 THEN NEW(a); IF a # NIL THEN a.data := body; store := a END   (* LIMITS.md#large-jobs *)
+  ELSIF n <= 1048576 THEN NEW(b); IF b # NIL THEN b.data := body; store := b END   (* LIMITS.md#large-jobs *)
+  ELSIF n <= 4194304 THEN NEW(c); IF c # NIL THEN c.data := body; store := c END   (* LIMITS.md#large-jobs *)
+  ELSIF n <= 16777216 THEN NEW(d); IF d # NIL THEN d.data := body; store := d END   (* LIMITS.md#large-jobs *)
+  ELSIF n <= 67108864 THEN NEW(e); IF e # NIL THEN e.data := body; store := e END   (* LIMITS.md#large-jobs *)
+  ELSIF n <= 268435456 THEN NEW(f); IF f # NIL THEN f.data := body; store := f END   (* LIMITS.md#large-jobs *)
+  END
+RETURN store
+END Stored;
+
+(* Write once: to a worker, or from a worker to standard output. *)
+PROCEDURE Write(VAR pipe: H.Handle; inWorker: BOOLEAN; VAR data: ARRAY OF BYTE; from, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF inWorker THEN rc := C.WriteSome(1, data, from, count, n) ELSE rc := H.WriteSome(pipe, data, from, count, n) END
+RETURN rc
+END Write;
+
+PROCEDURE WriteStored(VAR pipe: H.Handle; inWorker: BOOLEAN; store: Store; from, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF store IS Store1 THEN rc := Write(pipe, inWorker, store(Store1).data, from, count, n)
+  ELSIF store IS Store2 THEN rc := Write(pipe, inWorker, store(Store2).data, from, count, n)
+  ELSIF store IS Store3 THEN rc := Write(pipe, inWorker, store(Store3).data, from, count, n)
+  ELSIF store IS Store4 THEN rc := Write(pipe, inWorker, store(Store4).data, from, count, n)
+  ELSIF store IS Store5 THEN rc := Write(pipe, inWorker, store(Store5).data, from, count, n)
+  ELSE rc := Write(pipe, inWorker, store(Store6).data, from, count, n)
+  END
+RETURN rc
+END WriteStored;
+
+(* The next bytes of a message that is not stored, from byte `from` of its header and body on. Returns how many. The header goes with
+   a small body, but alone before a larger one, so that a whole block can be copied at once. A body of more than one block is read
+   byte by byte, which costs 10 to 20 ns for each byte with Oberon 1.2.0 and 1 to 2 with 1.3.0. *)
+PROCEDURE Fill(VAR block: Block; VAR header: Frames.Header; body: BYTES; from: INTEGER): INTEGER;
+VAR i, count: INTEGER;
+BEGIN
+  count := LEN(body);
+  IF from = 0 THEN
+    FOR i := 0 TO Frames.Size - 1 DO block[i] := header[i] END;
+    IF count > Small THEN count := 0 ELSE cut := body END;
+    FOR i := 0 TO count - 1 DO block[Frames.Size + i] := cut[i] END;
+    INC(count, Frames.Size)
+  ELSIF count <= LEN(block) THEN block := body
+  ELSE
+    DEC(from, Frames.Size); DEC(count, from);
+    IF count > LEN(block) THEN count := LEN(block) END;
+    FOR i := 0 TO count - 1 DO block[i] := body[from + i] END
+  END
+RETURN count
+END Fill;
+
+(* Write what the pipe takes now, but one block at most, so that the other workers do not wait. *)
+PROCEDURE Send(s: State; VAR w: Worker; k: INTEGER);
+VAR n, rc, count: INTEGER;
+BEGIN
+  IF (w.sent >= Frames.Size) & (w.store # NIL) THEN
+    count := w.total - w.sent;
+    IF count > LEN(w.io.out) THEN count := LEN(w.io.out) END;
+    WHILE (count > 0) & (rc = HostOk) DO
+      rc := WriteStored(w.writer, FALSE, w.store, w.sent - Frames.Size, count, n);
+      IF rc = HostOk THEN INC(w.sent, n); DEC(count, n) END
+    END
+  ELSE
+    IF w.at = w.filled THEN w.filled := Fill(w.io.out, w.out, w.job.payload, w.sent); w.at := 0 END;
+    WHILE (w.at < w.filled) & (rc = HostOk) DO
+      rc := Write(w.writer, FALSE, w.io.out, w.at, w.filled - w.at, n);
+      IF rc = HostOk THEN INC(w.at, n); INC(w.sent, n) END
+    END
+  END;
+  IF w.sent = w.total THEN Discard(w.store) END;
+  IF (rc # HostOk) & (rc # Again) THEN Leave(s, w, Lost, Asked)
+  ELSIF w.watched # (w.sent < w.total) THEN
+    w.watched := ~w.watched;
+    IF w.watched THEN rc := E.Add(s.events, w.writer, 2, 4 * k + Writer)
+    ELSE rc := E.Remove(s.events, w.writer) END;
+    IF rc # HostOk THEN s.broken := TRUE END
+  END
+END Send;
+
+PROCEDURE Assign(s: State; VAR w: Worker; k: INTEGER);
+BEGIN
+  w.job := s.waiting.first; Remove(s.waiting, Stage, w.job);
+  w.job.state := Running; w.state := Working; w.until := After(s.options.timeLimit);
+  w.sent := 0; w.total := Frames.Size + LEN(w.job.payload); w.at := 0; w.filled := 0;
+  w.store := Stored(w.job.payload);
+  Frames.Put(w.out, Frames.Job, w.job.result.job, s.options.answerBytes, LEN(w.job.payload));
+  Send(s, w, k)
+END Assign;
+
+(* How many more bytes the block takes: no more than belong to the message. *)
+PROCEDURE Wanted(VAR w: Worker): INTEGER;
+VAR count: INTEGER;
+BEGIN
+  count := w.frame.length - w.body.length;
+  IF count > LEN(w.io.in) THEN count := LEN(w.io.in) END
+RETURN count - w.have
+END Wanted;
+
+(* Is this the header that the worker owes now? *)
+PROCEDURE Expected(s: State; VAR w: Worker): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  IF Frames.Get(w.head, w.frame) # Frames.Ok THEN ok := FALSE
+  ELSIF w.state = Starting THEN
+    ok := (w.frame.kind = Frames.Hello) & (w.frame.id = 0) & (w.frame.length = 0)
+  ELSIF w.frame.id # w.job.result.job THEN ok := FALSE
+  ELSIF w.frame.kind = Frames.Answer THEN ok := w.frame.length <= s.options.answerBytes
+  ELSE
+    ok := (w.frame.kind = Frames.TooLong) & (w.frame.length = 0)
+          & (w.frame.code > s.options.answerBytes)
+  END
+RETURN ok
+END Expected;
+
+(* A whole message has arrived. *)
+PROCEDURE Receive(s: State; VAR w: Worker);
+VAR job: Job;
+BEGIN
+  IF w.state = Working THEN
+    job := w.job; w.job := NIL; s.barren := 0;
+    IF w.frame.kind = Frames.TooLong THEN Finish(s, job, AnswerTooLarge, w.frame.code)
+    ELSE
+      job.result.answer := Whole(w.body);
+      IF w.frame.code = 0 THEN Finish(s, job, Ok, 0) ELSE Finish(s, job, Failed, w.frame.code) END
+    END
+  END;
+  w.state := Idle; w.until := 0; w.got := 0; w.have := 0
+END Receive;
+
+(* Read once, and look at what has come: first the header, then the body. Anything that is not the message the worker owes ends it.
+   TRUE when bytes came and more may follow. *)
+PROCEDURE Listen(s: State; VAR w: Worker): BOOLEAN;
+VAR n, rc: INTEGER; ok, header, foreign: BOOLEAN;
+BEGIN
+  header := w.got < Frames.Size;
+  IF header THEN rc := H.ReadSome(w.reader, w.head, w.got, Frames.Size - w.got, n)
+  ELSE rc := H.ReadSome(w.reader, w.io.in, w.have, Wanted(w), n) END;
+  IF rc = HostOk THEN
+    ok := (w.state # Idle) & ((w.state # Working) OR (w.sent = w.total));
+    IF header THEN
+      INC(w.got, n); foreign := ~Frames.Begins(w.head, w.got); ok := ok & ~foreign;
+      IF ok & (w.got = Frames.Size) THEN ok := Expected(s, w) END
+    ELSIF ok THEN
+      INC(w.have, n);
+      IF Wanted(w) = 0 THEN Gather(w.io.in, w.have, w.body); w.have := 0 END
+    END;
+    IF foreign THEN Leave(s, w, Printed, Terminated)
+    ELSIF ~ok THEN Leave(s, w, Corrupt, Terminated)
+    ELSIF (w.got = Frames.Size) & (w.body.length = w.frame.length) THEN Receive(s, w)
+    END
+  ELSIF rc # Again THEN Leave(s, w, Lost, Asked)   (* the end: it is on its way out *)
+  END
+RETURN (rc = HostOk) & w.open
+END Listen;
+
+(* The process has ended. Settle its job and free its place. *)
+PROCEDURE Collect(s: State; VAR w: Worker);
+VAR code, rc: INTEGER; job: Job; unfinished: BYTES;
+BEGIN
+  rc := H.Reap(w.child, code);
+  IF rc = HostOk THEN
+    (* What it wrote before it ended is still in the pipe. *)
+    IF w.open THEN WHILE Listen(s, w) DO END END;
+    ClosePipes(w);
+    IF w.state # Leaving THEN w.verdict := Lost END;
+    job := w.job; w.job := NIL; w.state := Absent; w.until := 0; w.again := 0;
+    w.got := 0; w.have := 0;
+    unfinished := Whole(w.body);
+    IF job = NIL THEN INC(s.barren)
+    ELSIF (w.sent = 0) & ((w.verdict = Lost) OR (w.verdict = Printed) OR (w.verdict = Corrupt)) THEN
+      (* Not one byte of the job was handed over. *)
+      INC(s.barren); job.state := Waiting; Prepend(s.waiting, Stage, job)
+    ELSE
+      s.barren := 0;
+      IF w.verdict # Lost THEN Finish(s, job, w.verdict, 0)
+      ELSIF job.tries < s.options.retries THEN
+        INC(job.tries); job.state := Waiting; Prepend(s.waiting, Stage, job)
+      ELSE Finish(s, job, Lost, code)
+      END
+    END
+  ELSIF rc = Again THEN
+    (* On a Mac the event can come some milliseconds before the process can be
+       collected. Sleep in between, and do not wake for that event again. *)
+    IF w.again = 0 THEN rc := E.Remove(s.events, w.child) END;
+    w.again := After(1)
+  ELSE s.broken := TRUE
+  END
+END Collect;
+
+PROCEDURE Start(s: State; VAR w: Worker; k: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  IF w.io = NIL THEN NEW(w.io) END;
+  ok := (w.io # NIL) & (H.Spawn(w.child, w.reader, w.writer, s.program, Marker + s.options.argument) = HostOk);
+  IF ok THEN
+    w.state := Starting; w.open := TRUE; w.until := After(s.options.startLimit);
+    IF (E.Add(s.events, w.child, 1, 4 * k + Child) # HostOk)
+       OR (E.Add(s.events, w.reader, 1, 4 * k + Reader) # HostOk) THEN s.broken := TRUE END
+  END
+RETURN ok
+END Start;
+
+(* ---- The whole pool ---- *)
+
+(* Give waiting jobs to idle workers, and start as many workers as the
+   remaining jobs need. *)
+PROCEDURE Supply(s: State);
+VAR k, coming, present: INTEGER; tried: BOOLEAN;
+BEGIN
+  FOR k := 0 TO s.workers - 1 DO
+    IF (s.crew[k].state = Idle) & (s.waiting.first # NIL) THEN Assign(s, s.crew[k], k) END;
+    IF s.crew[k].state = Starting THEN INC(coming) END;
+    IF s.crew[k].state # Absent THEN INC(present) END
+  END;
+  REPEAT
+    tried := FALSE;
+    FOR k := 0 TO s.workers - 1 DO
+      IF (s.crew[k].state = Absent) & (s.waiting.count > coming)
+         & (s.barren <= s.options.restarts) THEN
+        tried := TRUE;
+        IF Start(s, s.crew[k], k) THEN INC(coming); INC(present) ELSE INC(s.barren) END
+      END
+    END
+  UNTIL (present > 0) OR ~tried;
+  WHILE (present = 0) & (s.waiting.first # NIL) DO Finish(s, s.waiting.first, NoWorkers, 0) END
+END Supply;
+
+PROCEDURE Act(s: State; VAR w: Worker; k, what: INTEGER);
+VAR more: BOOLEAN;
+BEGIN
+  IF w.state = Absent THEN (* an event of a worker that is gone *)
+  ELSIF what = Child THEN Collect(s, w)
+  ELSIF ~w.open THEN (* nor of a closed pipe *)
+  ELSIF what = Reader THEN more := Listen(s, w)
+  ELSIF w.watched THEN Send(s, w, k)
+  END
+END Act;
+
+PROCEDURE Expire(s: State; VAR w: Worker);
+BEGIN
+  IF w.state = Leaving THEN Insist(s, w)
+  ELSIF w.state = Working THEN Leave(s, w, TimedOut, Terminated)
+  ELSE Leave(s, w, Lost, Terminated)
+  END
+END Expire;
+
+(* Sleep until something happens, but not past `until` (0 for none), then
+   deal with everything that is ready. *)
+PROCEDURE Turn(s: State; until: INTEGER);
+VAR k, due, now, millis, cookie, flags, rc, events: INTEGER;
+BEGIN
+  due := until;
+  FOR k := 0 TO s.workers - 1 DO
+    IF (s.crew[k].until # 0) & ((due = 0) OR (s.crew[k].until < due)) THEN due := s.crew[k].until END;
+    IF (s.crew[k].again # 0) & ((due = 0) OR (s.crew[k].again < due)) THEN due := s.crew[k].again END
+  END;
+  millis := MaxMillis;
+  IF due # 0 THEN
+    now := Host.Monotonic();
+    IF due <= now THEN millis := 0
+    ELSIF (due - now) DIV 1000000 < MaxMillis THEN millis := (due - now + 999999) DIV 1000000 END
+  END;
+  rc := E.Wait(s.events, millis, cookie, flags);
+  WHILE (rc = HostOk) & (events < 4 * s.workers) DO   (* LIMITS.md#turns *)
+    Act(s, s.crew[cookie DIV 4], cookie DIV 4, cookie MOD 4); INC(events);
+    rc := E.Wait(s.events, 0, cookie, flags)
+  END;
+  IF (rc # HostOk) & (rc # Again) THEN s.broken := TRUE END;
+  now := Host.Monotonic();
+  FOR k := 0 TO s.workers - 1 DO
+    IF (s.crew[k].until # 0) & (s.crew[k].until <= now) THEN Expire(s, s.crew[k]) END;
+    IF (s.crew[k].again # 0) & (s.crew[k].again <= now) THEN Collect(s, s.crew[k]) END
+  END
+END Turn;
+
+PROCEDURE Find(p: Pool): State;
+VAR s: State;
+BEGIN
+  s := pools;
+  WHILE (s # NIL) & (s.id # p.id) DO s := s.next END
+RETURN s
+END Find;
+
+(* ---- For the parent ---- *)
+
+(** Set every option to its default. A new Options is not ready to use without this. *)
+PROCEDURE Defaults*(VAR options: Options);
+BEGIN
+  options.program := ""; options.argument := "";
+  options.jobs := 1000; options.jobBytes := 67108864; options.answerBytes := 67108864;   (* LIMITS.md#defaults-of-the-options *)
+  options.timeLimit := Forever; options.startLimit := 30000; options.grace := 1000;   (* LIMITS.md#defaults-of-the-options *)
+  options.retries := 0; options.restarts := 5
+END Defaults;
+
+PROCEDURE Clean(text: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  WHILE (i < LEN(text)) & (text[i] # 0X) DO INC(i) END
+RETURN i = LEN(text)
+END Clean;
+
+PROCEDURE Limit(millis: INTEGER): BOOLEAN;
+RETURN (millis = Forever) OR (millis > 0) & (millis <= MaxMillis)
+END Limit;
+
+PROCEDURE Valid(workers: INTEGER; options: Options): BOOLEAN;
+RETURN (workers >= 1) & (workers <= MaxWorkers) & Clean(options.program) & Clean(options.argument)
+  & (options.jobs >= 1)
+  & (options.jobBytes >= 0)
+  & (options.answerBytes >= 0)
+  & Limit(options.timeLimit) & Limit(options.startLimit)
+  & (options.grace >= 0) & (options.grace <= MaxMillis)
+  & (options.retries >= 0) & (options.restarts >= 0)
+END Valid;
+
+(* Is this the file of a program with a pool? Every such program holds the
+   Marker, so nothing else is ever started under a false name. Host has no
+   call for the file that this program really came from. *)
+PROCEDURE HasPool(path: STRING): BOOLEAN;
+VAR f: Files.File; info: Directories.Info; found: BOOLEAN;
+    size, last, have, n, at, i, why: INTEGER;
+    mark: ARRAY 32 OF BYTE; skip: ARRAY 256 OF INTEGER;   (* LIMITS.md#search-for-the-mark *)
+BEGIN
+  (* Horspool's search: look at the last byte of a place first, and skip as far
+     as that byte allows. Most bytes of the file are never looked at. *)
+  size := LEN(Marker); last := size - 1;
+  FOR i := 0 TO 255 DO skip[i] := size END;   (* LIMITS.md#search-for-the-mark *)
+  FOR i := 0 TO last DO mark[i] := ORD(Marker[i]) END;
+  FOR i := 0 TO last - 1 DO skip[mark[i]] := last - i END;
+  (* Opening a named pipe could wait forever. *)
+  IF (Directories.Inspect(path, info, why) = IO.Ok)
+     & ((info.kind = Directories.Regular) OR (info.kind = Directories.Link))
+     & (Files.OpenRead(f, path) = IO.Ok) THEN
+    WHILE ~found & (Files.ReadSome(f, inbox, have, LEN(inbox) - have, n) = IO.Ok) DO
+      INC(have, n); at := 0;
+      WHILE ~found & (at + last < have) DO
+        i := last;
+        WHILE (i >= 0) & (inbox[at + i] = mark[i]) DO DEC(i) END;
+        found := i < 0; INC(at, skip[inbox[at + last]])
+      END;
+      (* The mark can go on in the next piece. *)
+      IF at > have THEN at := have END;
+      FOR i := at TO have - 1 DO inbox[i - at] := inbox[i] END;
+      DEC(have, at)
+    END;
+    why := Files.Close(f)
+  END
+RETURN found
+END HasPool;
+
+(* Start the first worker, and so learn whether the program can be started.
+   A bare name was found through PATH by whoever started this program, so
+   try the same places in the same order. *)
+PROCEDURE First(s: State): BOOLEAN;
+VAR name, path, folder: STRING; i: INTEGER; bare, ok: BOOLEAN;
+
+  PROCEDURE Itself(program: STRING): BOOLEAN;
+  VAR ok: BOOLEAN;
+  BEGIN
+    s.program := program;
+    IF HasPool(program) THEN ok := Start(s, s.crew[0], 0) END
+  RETURN ok
+  END Itself;
+BEGIN
+  name := s.options.program;
+  IF name # "" THEN s.program := name; ok := Start(s, s.crew[0], 0)
+  ELSIF (Process.ProgramName(name) = Process.Ok) & (name # "") THEN
+    bare := TRUE;
+    FOR i := 0 TO LEN(name) - 1 DO IF name[i] = "/" THEN bare := FALSE END END;
+    IF ~bare THEN ok := Itself(name)
+    ELSIF Process.Environment("PATH", path) = Process.Ok THEN
+      i := 0;
+      REPEAT
+        folder := "";
+        WHILE (i < LEN(path)) & (path[i] # ":") DO folder := folder + STR(path[i]); INC(i) END;
+        INC(i);
+        IF folder = "" THEN folder := "." END;
+        ok := Itself(folder + "/" + name)
+      UNTIL ok OR (i > LEN(path))
+    END
+  END
+RETURN ok
+END First;
+
+(** Is this process a worker of a pool? You need it only if `main` must do something before Serve in the program but not in a worker. *)
+PROCEDURE IsWorker*(): BOOLEAN;
+VAR text: STRING; i: INTEGER;
+BEGIN
+  IF (Process.ArgumentCount() = 1) & (Process.Argument(0, text) = Process.Ok) THEN
+    WHILE (i < LEN(Marker)) & (i < LEN(text)) & (text[i] = Marker[i]) DO INC(i) END
+  END
+RETURN i = LEN(Marker)
+END IsWorker;
+
+(** Open a pool like Open, with your own options. Start with Defaults. Returns the same statuses as Open. *)
+PROCEDURE OpenWith*(VAR p: Pool; workers: INTEGER; options: Options): INTEGER;
+VAR s: State; ignored, status: INTEGER;
+BEGIN
+  IF IsWorker() THEN status := InWorker
+  ELSIF Find(p) # NIL THEN status := Busy
+  ELSIF ~Valid(workers, options) THEN status := Invalid
+  ELSE
+    NEW(s);
+    IF s = NIL THEN status := HostFailed
+    ELSIF E.Create(s.events) # HostOk THEN FREE(s); status := HostFailed
+    ELSE
+      s.workers := workers; s.options := options;
+      IF First(s) THEN
+        INC(lastPool); s.id := lastPool; s.next := pools; pools := s; p.id := s.id
+      ELSE ignored := E.Close(s.events); FREE(s.crew[0].io); FREE(s); status := CannotStart
+      END
+    END
+  END
+RETURN status
+END OpenWith;
+
+(** Open a pool of 1 to MaxWorkers workers. As many as this computer has cores is a good number for work that computes; Oberon cannot tell
+    you how many it has. A worker process starts when there is a job for it.
+    Ok, or Invalid, Busy, InWorker, CannotStart or HostFailed; then nothing is open that was not open before. After Ok, call Close at the
+    end. *)
+PROCEDURE Open*(VAR p: Pool; workers: INTEGER): INTEGER;
+VAR options: Options;
+BEGIN
+  Defaults(options)
+RETURN OpenWith(p, workers, options)
+END Open;
+
+(** Give the pool one job and go on. `id` is its identity: 0 for the first job of a pool, then 1, 2 and so on. Get the results with Next,
+    NextFinished or Take.
+    Ok, or Full (take a result, then submit again), TooLarge, Closed or HostFailed; then the job was not taken and `id` is unchanged. *)
+PROCEDURE Submit*(VAR p: Pool; job: BYTES; VAR id: INTEGER): INTEGER;
+VAR s: State; node: Job; status: INTEGER;
+BEGIN
+  s := Find(p);
+  IF s = NIL THEN status := Closed
+  ELSIF LEN(job) > s.options.jobBytes THEN status := TooLarge
+  ELSIF s.given.count >= s.options.jobs THEN status := Full
+  ELSIF s.broken THEN status := HostFailed
+  ELSE
+    NEW(node);
+    IF node = NIL THEN status := HostFailed
+    ELSE
+      node.payload := job; node.result.job := s.last; INC(s.last);
+      Append(s.given, Given, node); Append(s.rows[node.result.job MOD Rows], Row, node); Append(s.waiting, Stage, node);
+      id := node.result.job;
+      Supply(s); Turn(s, 1); Supply(s)
+    END
+  END
+RETURN status
+END Submit;
+
+PROCEDURE Named(s: State; id: INTEGER): Job;
+VAR job: Job;
+BEGIN
+  job := s.rows[id MOD Rows].first;
+  WHILE (job # NIL) & (job.result.job # id) DO job := job.next[Row] END
+RETURN job
+END Named;
+
+(* Give out the result of a finished job, and forget the job. *)
+PROCEDURE Deliver(s: State; job: Job; VAR result: Result);
+BEGIN
+  result := job.result; Remove(s.given, Given, job); Remove(s.done, Stage, job);
+  Remove(s.rows[result.job MOD Rows], Row, job); FREE(job)
+END Deliver;
+
+(*! `order` comes before `millis`. If you exchange them, you get Invalid: neither order is a valid time. *)
+(** The next result with a limit to the wait. `order` is InOrder or AsFinished. `millis` is 0 to look without waiting, 1 to MaxMillis, or
+    Forever. Each result is given once.
+    Ok means that `result` holds a result; whether the job succeeded is in `result.status`. Otherwise `result` is unchanged: Pending
+    (nothing in time), Empty, Invalid, Closed or HostFailed.
+    If your program works for long between calls, call this with 0 now and then: the pool moves only during its calls. *)
+PROCEDURE Take*(VAR p: Pool; order, millis: INTEGER; VAR result: Result): INTEGER;
+VAR s: State; job: Job; until, status: INTEGER;
+BEGIN
+  s := Find(p); status := Pending;
+  IF s = NIL THEN status := Closed
+  ELSIF (order # InOrder) & (order # AsFinished) OR (millis # 0) & ~Limit(millis) THEN
+    status := Invalid
+  ELSE
+    until := After(millis);
+    Supply(s); Turn(s, 1);
+    REPEAT
+      Supply(s);
+      job := s.done.first;
+      IF (order = InOrder) & (s.given.first # NIL) THEN
+        job := s.given.first;
+        IF job.state # Done THEN job := NIL END
+      END;
+      IF job # NIL THEN
+        Deliver(s, job, result); status := Ok
+      ELSIF s.given.first = NIL THEN status := Empty
+      ELSIF s.broken THEN status := HostFailed
+      ELSIF (until = 0) OR (Host.Monotonic() < until) THEN Turn(s, until)
+      ELSE until := -1
+      END
+    UNTIL (status # Pending) OR (until = -1)
+  END
+RETURN status
+END Take;
+
+(** The result of the job `id`, whenever you want that one. It never waits.
+    Ok means that `result` holds it; whether the job succeeded is in `result.status`. Otherwise `result` is unchanged: Pending (the job
+    waits or runs), Unknown (never given, or its result was taken already), Closed or HostFailed. *)
+PROCEDURE TakeJob*(VAR p: Pool; id: INTEGER; VAR result: Result): INTEGER;
+VAR s: State; job: Job; status: INTEGER;
+BEGIN
+  s := Find(p);
+  IF s = NIL THEN status := Closed
+  ELSE
+    Supply(s); Turn(s, 1); Supply(s);
+    job := Named(s, id);
+    IF job = NIL THEN status := Unknown
+    ELSIF job.state = Done THEN Deliver(s, job, result)
+    ELSIF s.broken THEN status := HostFailed
+    ELSE status := Pending
+    END
+  END
+RETURN status
+END TakeJob;
+
+(** Wait for the next result, in the order in which you gave the jobs. Ok means that `result` holds a result; whether the job succeeded is
+    in `result.status`. Empty after the last one, or Closed or HostFailed; then `result` is unchanged. *)
+PROCEDURE Next*(VAR p: Pool; VAR result: Result): INTEGER;
+RETURN Take(p, InOrder, Forever, result)
+END Next;
+
+(** The same as Next, but whichever job finishes next. `result.job` says which it was. *)
+PROCEDURE NextFinished*(VAR p: Pool; VAR result: Result): INTEGER;
+RETURN Take(p, AsFinished, Forever, result)
+END NextFinished;
+
+(*! The simplest way: all jobs in one array, all answers in another. If there are more jobs than you want in memory, use Submit and Next. *)
+(** Run the first `count` jobs and wait for all of them. `results[i]` belongs to `jobs[i]`, whichever finished first. There may be more
+    jobs than workers, and more than the option `jobs`.
+    Ok if every job is Ok, otherwise the status of the first job that is not; look at each `results[i].status`. Closed, Busy (the pool
+    still holds jobs), Invalid, NoSpace and TooLarge mean that no job ran and `results` is unchanged. HostFailed can come at any time. *)
+PROCEDURE Run*(VAR p: Pool; jobs: ARRAY OF BYTES; count: INTEGER;
+               VAR results: ARRAY OF Result): INTEGER;
+VAR s: State; i, given, taken, id, status, verdict: INTEGER;
+BEGIN
+  s := Find(p);
+  IF s = NIL THEN status := Closed
+  ELSIF s.given.first # NIL THEN status := Busy
+  ELSIF (count < 0) OR (count > LEN(jobs)) THEN status := Invalid
+  ELSIF count > LEN(results) THEN status := NoSpace
+  ELSE
+    FOR i := 0 TO count - 1 DO
+      IF LEN(jobs[i]) > s.options.jobBytes THEN status := TooLarge END
+    END
+  END;
+  WHILE (status = Ok) & (taken < count) DO
+    IF (given < count) & (s.given.count < s.options.jobs) THEN
+      status := Submit(p, jobs[given], id); INC(given)
+    ELSE
+      status := Next(p, results[taken]);
+      IF (status = Ok) & (verdict = Ok) THEN verdict := results[taken].status END;
+      INC(taken)
+    END
+  END;
+  IF status = Ok THEN status := verdict END
+RETURN status
+END Run;
+
+(** A whole number as a job or an answer. ToInt reads it. It is the number in decimal digits, as text. *)
+PROCEDURE FromInt*(value: INTEGER): BYTES;
+RETURN Text.Encode(Text.FromInt(value))
+END FromInt;
+
+(** The whole number that a job or an answer holds: an optional sign and digits, and nothing else. FALSE if it holds anything else or a
+    number that INTEGER cannot hold; then `value` is unchanged. *)
+PROCEDURE ToInt*(data: BYTES; VAR value: INTEGER): BOOLEAN;
+VAR text: STRING; number, at: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (Text.Decode(data, text, at) = 0) & (Text.ParseInt(text, number, at) = 0);
+  IF ok THEN value := number END
+RETURN ok
+END ToInt;
+
+(** End one job. If it is running, its worker is ended, and a new one takes its place. The result of the job still comes, usually as
+    Cancelled, and you must still take it.
+    Ok, or Finished, Unknown or Closed. *)
+PROCEDURE Cancel*(VAR p: Pool; id: INTEGER): INTEGER;
+VAR s: State; job: Job; k, status: INTEGER;
+BEGIN
+  s := Find(p);
+  IF s = NIL THEN status := Closed
+  ELSE
+    job := Named(s, id);
+    IF job = NIL THEN status := Unknown
+    ELSIF job.state = Done THEN status := Finished
+    ELSIF job.state = Waiting THEN Finish(s, job, Cancelled, 0)
+    ELSE
+      WHILE s.crew[k].job # job DO INC(k) END;
+      IF s.crew[k].state = Working THEN Leave(s, s.crew[k], Cancelled, Terminated)
+      ELSIF (s.crew[k].verdict = Lost) OR (s.crew[k].sent = 0) THEN s.crew[k].verdict := Cancelled
+      END
+    END
+  END
+RETURN status
+END Cancel;
+
+PROCEDURE Forget(VAR list: List);
+VAR job: Job;
+BEGIN
+  WHILE list.first # NIL DO job := list.first; Remove(list, Given, job); FREE(job) END
+END Forget;
+
+(** End all workers and wait until the system has collected every one. Results that you have not taken are lost. A worker that does not
+    end by itself is terminated after the option `grace`, and killed after as long again.
+    Ok, Closed if the pool was not open, or HostFailed; the pool is closed in every case. *)
+PROCEDURE Close*(VAR p: Pool): INTEGER;
+VAR s, before: State; k, code, present, status: INTEGER;
+BEGIN
+  s := Find(p);
+  IF s = NIL THEN status := Closed
+  ELSE
+    FOR k := 0 TO s.workers - 1 DO
+      s.crew[k].job := NIL;
+      IF (s.crew[k].state # Absent) & (s.crew[k].state # Leaving) THEN Leave(s, s.crew[k], Lost, Asked) END
+    END;
+    REPEAT
+      present := 0;
+      FOR k := 0 TO s.workers - 1 DO
+        IF (s.crew[k].state # Absent) & s.broken THEN
+          (* No events any more: the last resort. *)
+          code := H.Kill(s.crew[k].child);
+          REPEAT UNTIL H.Reap(s.crew[k].child, code) # Again;
+          s.crew[k].state := Absent
+        END;
+        IF s.crew[k].state # Absent THEN INC(present) END
+      END;
+      IF present > 0 THEN Turn(s, 0) END
+    UNTIL present = 0;
+    Forget(s.given);
+    FOR k := 0 TO s.workers - 1 DO FREE(s.crew[k].io) END;
+    IF (E.Close(s.events) # HostOk) OR s.broken THEN status := HostFailed END;
+    IF pools = s THEN pools := s.next
+    ELSE
+      before := pools;
+      WHILE before.next # s DO before := before.next END;
+      before.next := s.next
+    END;
+    FREE(s); p.id := 0
+  END
+RETURN status
+END Close;
+
+(*! The shortest way, for one array of jobs. Starting workers takes some milliseconds, so keep a pool open if you have several arrays. *)
+(** Open a pool, Run the first `count` jobs, and Close it.
+    Ok if every job is Ok. Otherwise the first status that is not Ok, from Open, Run or Close, in this order. If no job ran, `results` is
+    unchanged. The options are the defaults. *)
+PROCEDURE RunOnce*(workers: INTEGER; jobs: ARRAY OF BYTES; count: INTEGER; VAR results: ARRAY OF Result): INTEGER;
+VAR pool: Pool; status, closed: INTEGER;
+BEGIN
+  status := Open(pool, workers);
+  IF status = Ok THEN
+    status := Run(pool, jobs, count, results); closed := Close(pool);
+    IF status = Ok THEN status := closed END
+  END
+RETURN status
+END RunOnce;
+
+(* ---- For the worker ---- *)
+
+(** In a worker, the text from the option `argument`. Elsewhere `""`. *)
+PROCEDURE Argument*(): STRING;
+VAR text, rest: STRING; i: INTEGER;
+BEGIN
+  IF IsWorker() & (Process.Argument(0, text) = Process.Ok) THEN
+    FOR i := LEN(Marker) TO LEN(text) - 1 DO rest := rest + STR(text[i]) END
+  END
+RETURN rest
+END Argument;
+
+PROCEDURE Reply(kind, id, code: INTEGER; body: BYTES): BOOLEAN;
+VAR header: Frames.Header; none: H.Handle; store: Store; from, sent, count, total, n, rc: INTEGER;
+BEGIN
+  Frames.Put(header, kind, id, code, LEN(body)); total := Frames.Size + LEN(body); n := 1;
+  store := Stored(body);
+  WHILE (sent < total) & (rc = HostOk) & (n > 0) DO
+    IF (sent >= Frames.Size) & (store # NIL) THEN rc := WriteStored(none, TRUE, store, sent - Frames.Size, total - sent, n)
+    ELSE
+      IF from = count THEN count := Fill(outbox, header, body, sent); from := 0 END;
+      rc := Write(none, TRUE, outbox, from, count - from, n); INC(from, n)
+    END;
+    INC(sent, n)
+  END;
+  Discard(store)
+RETURN sent = total
+END Reply;
+
+(* The next job. FALSE at the end of the input or when it is not a job. *)
+PROCEDURE Fetch(VAR frame: Frames.Frame; VAR body: BYTES): BOOLEAN;
+VAR header: Frames.Header; read: Parts; none: BYTES; got, count, have, n: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; body := none;
+  WHILE ok & (got < Frames.Size) DO
+    ok := C.ReadSome(header, got, Frames.Size - got, n) = HostOk; INC(got, n)
+  END;
+  ok := ok & (Frames.Get(header, frame) = Frames.Ok) & (frame.kind = Frames.Job)
+        & (frame.code >= 0);
+  WHILE ok & (read.length < frame.length) DO
+    count := frame.length - read.length;
+    IF count > LEN(inbox) THEN count := LEN(inbox) END;
+    have := 0;
+    WHILE ok & (have < count) DO ok := C.ReadSome(inbox, have, count - have, n) = HostOk; INC(have, n) END;
+    IF ok THEN Gather(inbox, count, read) END
+  END;
+  IF ok THEN body := Whole(read) END
+RETURN ok
+END Fetch;
+
+(*! Does every job come back as NoWorkers, or does your program seem to start itself again and again? Then this call is missing at the
+    very start of `main`. *)
+(** Call this first in `main`, with your procedure. In the program that the user started it returns FALSE at once: go on. In a worker it
+    does job after job, and returns TRUE when the pool is closed or its program has ended: then return from `main`.
+    Before this call, do not print and do not read standard input. *)
+PROCEDURE Serve*(work: Work): BOOLEAN;
+VAR frame: Frames.Frame; job, answer, none: BYTES; code: INTEGER; ok, worker: BOOLEAN;
+BEGIN
+  worker := IsWorker();
+  IF worker THEN
+    ok := Reply(Frames.Hello, 0, 0, none);
+    WHILE ok & Fetch(frame, job) DO
+      answer := none; code := work(job, answer);
+      IF LEN(answer) > frame.code THEN ok := Reply(Frames.TooLong, frame.id, LEN(answer), none)
+      ELSE ok := Reply(Frames.Answer, frame.id, code, answer)
+      END
+    END
+  END
+RETURN worker
+END Serve;
+
+(* ---- Words ---- *)
+
+(** A status of this module in words, for people: `Describe(Full)` is "the pool holds as many jobs as it may; take a result first". *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  CASE status OF
+    Ok: text := "done"
+  | Pending: text := "not finished yet"
+  | Invalid: text := "an argument or option is out of range"
+  | Busy: text := "the pool is already open, or still has jobs"
+  | Failed: text := "the work reported a failure"
+  | Cancelled: text := "cancelled"
+  | TooLarge: text := "the job has more bytes than the pool accepts"
+  | NoSpace: text := "the array of results is too short"
+  | Full: text := "the pool holds as many jobs as it may; take a result first"
+  | Closed: text := "the pool is not open"
+  | Empty: text := "no job is left"
+  | Lost: text := "the worker ended during the job"
+  | TimedOut: text := "the job took too long and its worker was ended"
+  | Printed: text := "the work printed to standard output, which belongs to the pool; print to standard error instead"
+  | Corrupt: text := "the worker sent a damaged answer"
+  | AnswerTooLarge: text := "the answer has more bytes than the pool accepts"
+  | NoWorkers: text := "no worker became ready; main must call Serve before anything else"
+  | Finished: text := "the job already has its result"
+  | Unknown: text := "the pool holds no such job"
+  | InWorker: text := "a worker cannot open a pool; main must call Serve first"
+  | CannotStart: text := "the worker program could not be started"
+  | HostFailed: text := "the system refused a resource that the pool needs"
+  ELSE text := "unknown status"
+  END
+RETURN text
+END Describe;
+
+(** One sentence about a result, for people. With Failed it includes the message of the work, if that is UTF-8 text of at most 1000 bytes. *)
+PROCEDURE Explain*(result: Result): STRING;
+VAR text, message: STRING; at: INTEGER;
+BEGIN
+  text := "job " + Text.FromInt(result.job) + ": " + Describe(result.status);
+  IF result.status = Failed THEN
+    text := text + ", status " + Text.FromInt(result.code);
+    IF (LEN(result.answer) > 0) & (LEN(result.answer) <= 1000)   (* LIMITS.md#message-in-explain *)
+       & (Text.Decode(result.answer, message, at) = 0) THEN text := text + ": " + message END
+  ELSIF result.status = AnswerTooLarge THEN text := text + ": " + Text.FromInt(result.code)
+  ELSIF result.status = Lost THEN
+    IF result.code >= 512 THEN text := text + ", its exit code is not known"
+    ELSIF result.code >= 256 THEN text := text + ", signal " + Text.FromInt(result.code - 256)
+    ELSE text := text + ", exit code " + Text.FromInt(result.code)
+    END
+  END
+RETURN text
+END Explain;
+END Workers.

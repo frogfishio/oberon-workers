@@ -1,0 +1,162 @@
+(* How fast is the pool, and when does it pay? Four tables, about a minute in all. Build it with -O.
+
+     oberon build --member benchmarks -O -o speed && ./speed
+
+   `./speed moving`, `computing`, `uneven` or `smallest` prints one of them. Times are from start to end, so other work on the
+   computer counts too: each number is the best of three. *)
+MODULE Main;
+IMPORT Workers, Console := IO.Console, IO, Text, Host, Process;
+
+CONST Most = 5;   (* 1, 2, 4, 8, 16 and 32 workers *)
+
+VAR jobs: ARRAY 4096 OF BYTES; results: ARRAY 4096 OF Workers.Result; perMilli: INTEGER;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Say;
+
+(* In a column. *)
+PROCEDURE Cell(value: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  text := Text.FromInt(value);
+  WHILE LEN(text) < 9 DO text := " " + text END
+RETURN text
+END Cell;
+
+PROCEDURE Number(data: BYTES): INTEGER;
+VAR text: STRING; value, at: INTEGER;
+BEGIN ASSERT((Text.Decode(data, text, at) = 0) & (Text.ParseInt(text, value, at) = 0))
+RETURN value
+END Number;
+
+PROCEDURE Ask(rounds: INTEGER): BYTES;
+RETURN Text.Encode(Text.FromInt(rounds))
+END Ask;
+
+(* Something that needs the processor and nothing else. *)
+PROCEDURE Compute(rounds: INTEGER): INTEGER;
+VAR i, x: INTEGER;
+BEGIN
+  x := 1;
+  FOR i := 1 TO rounds DO x := x * 48271 MOD 2147483647 END
+RETURN x
+END Compute;
+
+(* A number asks for so many rounds. Anything else comes back. *)
+PROCEDURE Work(job: BYTES; VAR answer: BYTES): INTEGER;
+BEGIN
+  IF job[0] = 0 THEN answer := job ELSE answer := Ask(Compute(Number(job))) END
+RETURN Workers.Ok
+END Work;
+
+(* The best of three runs of the first `count` jobs, in microseconds. The workers are there before the clock starts. *)
+PROCEDURE Best(workers, count: INTEGER): INTEGER;
+VAR pool: Workers.Pool; warm: ARRAY 64 OF BYTES; try, i, time, best: INTEGER;
+BEGIN
+  ASSERT(Workers.Open(pool, workers) = Workers.Ok);
+  FOR i := 0 TO workers - 1 DO warm[i] := Ask(perMilli * 20) END;
+  ASSERT(Workers.Run(pool, warm, workers, results) = Workers.Ok);
+  FOR try := 1 TO 3 DO
+    time := Host.Monotonic(); ASSERT(Workers.Run(pool, jobs, count, results) = Workers.Ok); time := (Host.Monotonic() - time) DIV 1000;
+    IF (try = 1) OR (time < best) THEN best := time END
+  END;
+  ASSERT(Workers.Close(pool) = Workers.Ok)
+RETURN best
+END Best;
+
+(* The same jobs without a pool. *)
+PROCEDURE Plain(count: INTEGER): INTEGER;
+VAR try, i, time, best, status: INTEGER;
+BEGIN
+  FOR try := 1 TO 3 DO
+    time := Host.Monotonic();
+    FOR i := 0 TO count - 1 DO status := Work(jobs[i], results[i].answer) END;
+    time := (Host.Monotonic() - time) DIV 1000;
+    IF (try = 1) OR (time < best) THEN best := time END
+  END
+RETURN best
+END Plain;
+
+PROCEDURE Moving;
+VAR block: ARRAY 1024 OF BYTE; data: BYTES; kib, count, i: INTEGER;
+BEGIN
+  Say("Moving: a job that comes back as its answer. Microseconds for each job.");
+  Say("      KiB   1 worker  4 workers  8 workers");
+  FOR i := 1 TO 1023 DO block[i] := i * 11 MOD 251 END;
+  data := BYTES(block); kib := 1;
+  WHILE kib <= 16384 DO
+    count := 65536 DIV kib;
+    IF count > 2000 THEN count := 2000 END;
+    FOR i := 0 TO count - 1 DO jobs[i] := data END;
+    Say(Cell(kib) + "  " + Cell(Best(1, count) DIV count) + "  " + Cell(Best(4, count) DIV count) + "  " + Cell(Best(8, count) DIV count));
+    IF kib < 16384 THEN FOR i := 1 TO 2 DO data := data + data END END;
+    kib := kib * 4
+  END
+END Moving;
+
+(* One line: the time without a pool, then with 1, 2, 4 ... workers, and how many times as fast that is. *)
+PROCEDURE Line(count: INTEGER);
+VAR plain, time, k, workers: INTEGER;
+BEGIN
+  plain := Plain(count); Say("   without a pool " + Cell(plain) + " us"); workers := 1;
+  FOR k := 0 TO Most DO
+    time := Best(workers, count);
+    Say("   " + Cell(workers) + " workers" + Cell(time) + " us, speed " + Text.FromInt(plain * 100 DIV time) + " %"); workers := workers * 2
+  END
+END Line;
+
+PROCEDURE Computing;
+VAR i: INTEGER;
+BEGIN
+  Say("Computing: 200 jobs of 5 ms each.");
+  FOR i := 0 TO 199 DO jobs[i] := Ask(5 * perMilli) END;
+  Line(200)
+END Computing;
+
+(* The same second of work, but one job takes 200 ms of it. *)
+PROCEDURE Uneven;
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO 160 DO jobs[i] := Ask(5 * perMilli) END;
+  jobs[160] := Ask(200 * perMilli);
+  Say("Uneven: 160 jobs of 5 ms and one of 200 ms, which comes last."); Line(161);
+  jobs[0] := jobs[160]; jobs[160] := jobs[1];
+  Say("Uneven: the same, but the long one comes first."); Line(161)
+END Uneven;
+
+PROCEDURE Smallest;
+VAR micros, count, i, plain: INTEGER;
+BEGIN
+  Say("Smallest: how long must a job take? Milliseconds for 200 ms of work.");
+  Say("  us/job    no pool  2 workers  4 workers  8 workers");
+  micros := 50;
+  WHILE micros <= 6400 DO
+    count := 200000 DIV micros;
+    FOR i := 0 TO count - 1 DO jobs[i] := Ask(micros * perMilli DIV 1000) END;
+    plain := Plain(count);
+    Say(Cell(micros) + "  " + Cell(plain DIV 1000) + "  " + Cell(Best(2, count) DIV 1000) + "  " + Cell(Best(4, count) DIV 1000) + "  "
+        + Cell(Best(8, count) DIV 1000));
+    micros := micros * 2
+  END
+END Smallest;
+
+PROCEDURE Tables;
+VAR name: STRING; time, x: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() > 0 THEN ASSERT(Process.Argument(0, name) = Process.Ok) END;
+  (* How many rounds are a millisecond here? *)
+  time := Host.Monotonic(); x := Compute(20000000); time := Host.Monotonic() - time;
+  perMilli := 20000000 * 1000000 DIV time + x DIV x - 1;
+  IF (name = "") OR (name = "moving") THEN Moving END;
+  IF (name = "") OR (name = "computing") THEN Computing END;
+  IF (name = "") OR (name = "uneven") THEN Uneven END;
+  IF (name = "") OR (name = "smallest") THEN Smallest END
+END Tables;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  IF ~Workers.Serve(Work) THEN Tables END
+RETURN 0
+END main;
+END Main.

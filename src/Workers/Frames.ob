@@ -1,0 +1,90 @@
+(** The messages between a pool and its workers. Each is a header of Size
+   bytes, then exactly `length` bytes of payload. Numbers are big-endian.
+
+     0  4  F5 4F 57 50. F5 never occurs in UTF-8, so printed text is not a frame.
+     4  1  version
+     5  1  kind
+     6  2  zero
+     8  8  identity of the job
+    16  8  code: Job, the longest answer allowed; Answer, the status of the
+           work; TooLong, the length of the answer that was not sent
+    24  8  length of the payload
+
+   A worker sends one Hello. Then it answers each Job with one Answer or
+   TooLong of the same identity. The end of its input ends the worker.
+
+   Workers uses this for you. You need it only to write a worker for a pool in another language. *)
+MODULE Workers.Frames;
+IMPORT Binary;
+
+CONST
+  (** From Get: `frame` holds the header. *)
+  Ok* = 0;
+  (** From Get: the first four bytes are not those of a header. *)
+  Foreign* = 1;
+  (** From Get: a header of another version. *)
+  WrongVersion* = 2;
+  (** From Get: a header with a kind, an identity or a length that cannot be. *)
+  Corrupt* = 3;
+  (** Kind: the worker is ready. *)
+  Hello* = 1;
+  (** Kind: a job for the worker. *)
+  Job* = 2;
+  (** Kind: the answer to a job. *)
+  Answer* = 3;
+  (** Kind: the answer was longer than allowed and was not sent. *)
+  TooLong* = 4;
+  (** The bytes of a header. *)
+  Size* = 32;   (* LIMITS.md#header *)
+  (** The version of the format that Put writes and Get accepts. *)
+  Version* = 1;
+
+TYPE
+  (** A header as it is sent. *)
+  Header* = ARRAY Size OF BYTE;
+  (** What a header says. The meaning of `code` depends on `kind`; `length` is the number of bytes that follow the header. *)
+  Frame* = RECORD kind*, id*, code*, length*: INTEGER END;
+
+PROCEDURE Mark(i: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  CASE i OF 0: value := 0F5H | 1: value := 4FH | 2: value := 57H | 3: value := 50H END
+RETURN value
+END Mark;
+
+(** Can the first `count` bytes still become a header? It looks at the first four at most, so foreign data is noticed early. *)
+PROCEDURE Begins*(VAR header: Header; count: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  WHILE (i < count) & (i < 4) & (header[i] = Mark(i)) DO INC(i) END   (* LIMITS.md#header *)
+RETURN (i = count) OR (i = 4)
+END Begins;
+
+(** Write a header. It does not check the values: `kind` must be one of the four kinds, and `id` and `length` not negative. *)
+PROCEDURE Put*(VAR header: Header; kind, id, code, length: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO 3 DO header[i] := Mark(i) END;   (* LIMITS.md#header *)
+  header[4] := Version; header[5] := kind; header[6] := 0; header[7] := 0; i := 8;
+  ASSERT(Binary.WriteI64BE(header, i, id));
+  ASSERT(Binary.WriteI64BE(header, i, code));
+  ASSERT(Binary.WriteI64BE(header, i, length))
+END Put;
+
+(** Read a whole header. Ok, Foreign, WrongVersion or Corrupt; `frame` changes only on Ok. *)
+PROCEDURE Get*(VAR header: Header; VAR frame: Frame): INTEGER;
+VAR f: Frame; i, status: INTEGER;
+BEGIN
+  f.kind := header[5]; i := 8;
+  ASSERT(Binary.ReadI64BE(header, i, f.id));
+  ASSERT(Binary.ReadI64BE(header, i, f.code));
+  ASSERT(Binary.ReadI64BE(header, i, f.length));
+  IF ~Begins(header, 4) THEN status := Foreign   (* LIMITS.md#header *)
+  ELSIF header[4] # Version THEN status := WrongVersion
+  ELSIF (f.kind < Hello) OR (f.kind > TooLong) OR (header[6] # 0) OR (header[7] # 0)
+        OR (f.id < 0) OR (f.length < 0) THEN status := Corrupt
+  ELSE frame := f
+  END
+RETURN status
+END Get;
+END Workers.Frames.

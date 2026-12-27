@@ -1,0 +1,137 @@
+(* The work of the test workers: the first byte of a job says what to do. *)
+MODULE Jobs;
+IMPORT Pool := Workers, Kit, Bytes, Managed := Bytes.Managed, Text, Children := Process.Children;
+
+(* The rest of a job after its first byte. *)
+PROCEDURE Rest(job: BYTES): BYTES;
+VAR buf: ARRAY 65536 OF BYTE; part: Bytes.Range; piece, rest, held, none: BYTES;
+BEGIN
+  part.start := 1;
+  WHILE part.start < LEN(job) DO
+    part.count := LEN(job) - part.start;
+    IF part.count > LEN(buf) THEN part.count := LEN(buf) END;
+    ASSERT(Managed.CopyFrom(job, part, buf, 0));
+    ASSERT(Managed.Freeze(buf, part.count, piece) = Managed.Ok);
+    held := rest; rest := none; rest := held + piece; held := none;
+    INC(part.start, part.count)
+  END
+RETURN rest
+END Rest;
+
+PROCEDURE Words(data: BYTES): STRING;
+VAR text: STRING; at: INTEGER;
+BEGIN ASSERT(Text.Decode(data, text, at) = 0)
+RETURN text
+END Words;
+
+PROCEDURE Number(data: BYTES): INTEGER;
+VAR value, at: INTEGER;
+BEGIN ASSERT(Text.ParseInt(Words(data), value, at) = 0)
+RETURN value
+END Number;
+
+(* n bytes that depend on their place. *)
+PROCEDURE Pattern*(n: INTEGER): BYTES;
+VAR block: ARRAY 65536 OF BYTE; part, held, none, data: BYTES; i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(block) - 1 DO block[i] := (i * 7 + i DIV 256) MOD 256 END;
+  WHILE LEN(data) < n DO
+    i := n - LEN(data);
+    IF i > LEN(block) THEN i := LEN(block) END;
+    ASSERT(Managed.Freeze(block, i, part) = Managed.Ok);
+    held := data; data := none; data := held + part; held := none
+  END
+RETURN data
+END Pattern;
+
+(* n bytes in which no two blocks of 64 KiB are alike: each says who made it and which block it is. *)
+PROCEDURE Stamped*(who, n: INTEGER): BYTES;
+VAR block: ARRAY 65536 OF BYTE; part, held, none, data: BYTES; i, number: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(block) - 1 DO block[i] := (i * 7 + i DIV 256) MOD 256 END;
+  WHILE LEN(data) < n DO
+    block[0] := who; block[1] := number MOD 256; block[40000] := number MOD 65536 DIV 256; INC(number);
+    i := n - LEN(data);
+    IF i > LEN(block) THEN i := LEN(block) END;
+    ASSERT(Managed.Freeze(block, i, part) = Managed.Ok);
+    held := data; data := none; data := held + part; held := none
+  END
+RETURN data
+END Stamped;
+
+(* 70000 bytes, doubled so many times. *)
+PROCEDURE Doubled*(times: INTEGER): BYTES;
+VAR data: BYTES; i: INTEGER;
+BEGIN
+  data := Stamped(1, 70000);
+  FOR i := 1 TO times DO data := data + data END
+RETURN data
+END Doubled;
+
+(* A sum that changes when two bytes change places. *)
+PROCEDURE Sum*(data: BYTES): INTEGER;
+VAR i, last, sum: INTEGER;
+BEGIN
+  last := LEN(data) - 1;
+  FOR i := 0 TO last DO sum := (sum * 31 + data[i] + 1) MOD 1000000007 END
+RETURN sum
+END Sum;
+
+PROCEDURE Two(data: BYTES; VAR first, second: INTEGER);
+VAR text: STRING; at: INTEGER;
+BEGIN
+  text := Words(data); first := 0; second := 0;
+  WHILE text[at] # " " DO first := first * 10 + ORD(text[at]) - 48; INC(at) END;
+  FOR at := at + 1 TO LEN(text) - 1 DO second := second * 10 + ORD(text[at]) - 48 END
+END Two;
+
+PROCEDURE Make*(op: STRING; rest: BYTES): BYTES;
+RETURN Text.Encode(op) + rest
+END Make;
+
+PROCEDURE Ask*(op, rest: STRING): BYTES;
+RETURN Text.Encode(op + rest)
+END Ask;
+
+(* Have a shell end this very process with a signal, and note it. It first waits
+   for the file `when`, if there is one to wait for. *)
+PROCEDURE Shoot(note, when: STRING);
+VAR child: Children.Child; args: ARRAY 5 OF STRING;
+BEGIN
+  args[0] := "-c"; args[1] := "while [ -n \"$2\" ] && [ ! -e \"$2\" ]; do sleep 0.01; done; kill -9 $PPID; printf x >> \"$1\""; args[2] := "sh"; args[3] := note; args[4] := when;
+  ASSERT(Children.Start(child, "/bin/sh", args, 5) = Children.Ok)
+END Shoot;
+
+PROCEDURE Work*(job: BYTES; VAR answer: BYTES): INTEGER;
+VAR op: CHAR; rest: BYTES; status, n: INTEGER;
+BEGIN
+  IF LEN(job) = 0 THEN op := "=" ELSE op := CHR(job[0]); rest := Rest(job) END;
+  IF op = "!" THEN Kit.Note("ran"); op := CHR(rest[0]); rest := Rest(rest) END;   (* count it, then do it *)
+  CASE op OF
+    "=": answer := rest
+  | "n": answer := Pattern(Number(rest))                            (* so many bytes *)
+  | "b": Two(rest, n, status); answer := Stamped(n, status); status := 0   (* made by n, so many bytes *)
+  | "d": answer := rest + rest
+  | "D": answer := Doubled(Number(rest))
+  | "c": answer := Text.Encode(Text.FromInt(Sum(rest)))
+  | "s": Kit.Pause(Number(rest)); answer := rest
+  | "w": Kit.Note(Words(rest) + ".begun");                          (* wait for a note *)
+         ASSERT(Kit.Await(Words(rest), 1)); answer := rest
+  | "N": Kit.Note(Words(rest)); answer := rest
+  | "h": Kit.Note(Words(rest)); Kit.Pause(60000)                   (* hang *)
+  | "f": answer := rest; status := 7                                (* fail *)
+  | "m": answer := rest; status := -9223372036854775807 - 1
+  | "a": Kit.Note(Words(rest)); ASSERT(FALSE)                       (* exit code 1 *)
+  | "t": n := 0; n := 1 DIV n                                       (* exit code 2 *)
+  | "k": Kit.Note(Words(rest)); Shoot("shot", ""); Kit.Pause(60000) (* killed during the job *)
+  | "l": Shoot(Words(rest), Words(rest) + ".go"); answer := rest  (* killed after the job *)
+  | "o": Kit.Note(Words(rest));                                     (* only the second try lives *)
+         ASSERT(Kit.Notes(Words(rest)) > 1); answer := rest
+  | "p": Kit.Say("a user's print"); Kit.Pause(60000)                (* the pool ends it for that *)
+  | "g": answer := Text.Encode(Pool.Argument())
+  | "i": answer := Text.Encode("no");
+         IF Pool.IsWorker() THEN answer := Text.Encode("yes") END
+  END
+RETURN status
+END Work;
+END Jobs.

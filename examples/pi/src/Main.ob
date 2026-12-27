@@ -1,0 +1,53 @@
+(* The area under 4 / (1 + x * x) from 0 to 1, which is pi, from 400 million thin strips.
+
+     oberon run --member examples/pi
+
+   The program prints the same digits with 1, 2, 4 and 8 workers. The last digits of a sum of REAL numbers depend on the order of the
+   additions. Here the parts are always the same, whatever the number of workers, and their sums are added in the order of the jobs. *)
+MODULE Main;
+IMPORT Workers, IO, Text, Console := IO.Console, Host;
+
+CONST Strips = 400000000; Parts = 200;
+
+(* In a worker: the sum of the heights in one part. *)
+PROCEDURE Heights(job: BYTES; VAR answer: BYTES): INTEGER;
+VAR part, i, size: INTEGER; x, sum: REAL;
+BEGIN
+  ASSERT(Workers.ToInt(job, part)); size := Strips DIV Parts;
+  FOR i := part * size TO (part + 1) * size - 1 DO
+    x := (FLT(i) + 0.5) / FLT(Strips); sum := sum + 4.0 / (1.0 + x * x)
+  END;
+  answer := Text.Encode(Text.FromReal(sum))   (* enough digits to give the same REAL back *)
+RETURN Workers.Ok
+END Heights;
+
+PROCEDURE Area(workers: INTEGER): REAL;
+VAR jobs: ARRAY Parts OF BYTES; results: ARRAY Parts OF Workers.Result; text: STRING; i, at: INTEGER; part, sum: REAL;
+BEGIN
+  FOR i := 0 TO Parts - 1 DO jobs[i] := Workers.FromInt(i) END;
+  ASSERT(Workers.RunOnce(workers, jobs, Parts, results) = Workers.Ok);
+  FOR i := 0 TO Parts - 1 DO
+    ASSERT(Text.Decode(results[i].answer, text, at) = 0); ASSERT(Text.ParseReal(text, part, at) = 0); sum := sum + part
+  END
+RETURN sum / FLT(Strips)
+END Area;
+
+PROCEDURE Compare;
+VAR workers, k, time: INTEGER; area, first: REAL;
+BEGIN
+  workers := 1;
+  FOR k := 0 TO 3 DO
+    time := Host.Monotonic(); area := Area(workers); time := (Host.Monotonic() - time) DIV 1000000;
+    IF k = 0 THEN first := area END;
+    ASSERT(area = first);
+    ASSERT(Console.PrintLine(Text.FromReal(area) + " with " + Text.FromInt(workers) + " workers in " + Text.FromInt(time) + " ms") = IO.Ok);
+    workers := workers * 2
+  END
+END Compare;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  IF ~Workers.Serve(Heights) THEN Compare END
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,112 @@
+(* For Linux only: elsewhere it says so and ends with an error.
+   A server on all cores. Each worker listens on the same port, and Linux divides the connections among them, in no promised order. The
+   program itself then plays the clients and stops the workers. *)
+MODULE Main;
+IMPORT Workers, TCP := Net.TCP, IP := Net.IP, S := Net.Status, IO, Console := IO.Console, Files := IO.Files, E := Host.Events, Text;
+
+CONST Processes = 4; Clients = 100; Stop = 0; Hello = 1;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Say;
+
+PROCEDURE Wait(VAR events: E.Handle);
+VAR token, flags: INTEGER;
+BEGIN ASSERT(E.Wait(events, 10000, token, flags) = 0)
+END Wait;
+
+(* Wait until the stream can be read or written. *)
+PROCEDURE Ready(VAR stream: TCP.Stream; what: INTEGER);
+VAR events: E.Handle;
+BEGIN
+  ASSERT(E.Create(events) = 0); ASSERT(TCP.Watch(events, stream, what, 1) = IO.Ok);
+  Wait(events); ASSERT(E.Close(events) = 0)
+END Ready;
+
+PROCEDURE Send(VAR stream: TCP.Stream; value: INTEGER);
+VAR data: ARRAY 1 OF BYTE; n: INTEGER;
+BEGIN data[0] := value; ASSERT(TCP.WriteSome(stream, data, 0, 1, n) = IO.Ok)
+END Send;
+
+PROCEDURE Receive(VAR stream: TCP.Stream): INTEGER;
+VAR data: ARRAY 1 OF BYTE; n: INTEGER;
+BEGIN Ready(stream, TCP.Readable); ASSERT(TCP.ReadSome(stream, data, 0, 1, n) = IO.Ok)
+RETURN data[0]
+END Receive;
+
+(* In a worker: one job is to serve until a client says Stop. The job is the address, the answer says how many clients came. *)
+PROCEDURE ServeClients(job: BYTES; VAR answer: BYTES): INTEGER;
+VAR text: STRING; local: IP.Endpoint; listener: TCP.Listener; stream: TCP.Stream; events: E.Handle; at, count, wish: INTEGER;
+BEGIN
+  ASSERT(Text.Decode(job, text, at) = 0); ASSERT(IP.ParseEndpoint(text, local));
+  ASSERT(TCP.ListenShared(listener, local, 64) = IO.Ok);
+  ASSERT(E.Create(events) = 0); ASSERT(TCP.WatchListener(events, listener, 1) = IO.Ok);
+  REPEAT
+    Wait(events); ASSERT(TCP.Accept(listener, stream) = IO.Ok);
+    wish := Receive(stream);
+    IF wish = Hello THEN INC(count) ELSE ASSERT(TCP.CloseListener(listener) = IO.Ok) END;
+    Send(stream, wish); ASSERT(TCP.Close(stream) = IO.Ok)
+  UNTIL wish = Stop;
+  ASSERT(E.Close(events) = 0);
+  answer := Text.Encode(Text.FromInt(count))
+RETURN Workers.Ok
+END ServeClients;
+
+(* A client. FALSE if nobody listens. *)
+PROCEDURE Ask(server: IP.Endpoint; wish: INTEGER): BOOLEAN;
+VAR stream: TCP.Stream; status: INTEGER;
+BEGIN
+  status := TCP.Connect(stream, server);
+  IF status = IO.WouldBlock THEN Ready(stream, TCP.Writable); status := TCP.Finish(stream) END;
+  IF status = IO.Ok THEN
+    Send(stream, wish); ASSERT(Receive(stream) = wish); ASSERT(TCP.Close(stream) = IO.Ok)
+  ELSE status := TCP.Close(stream); status := IO.Failed
+  END
+RETURN status = IO.Ok
+END Ask;
+
+(* A port that is free now. A real server has a fixed one and does not need this. *)
+PROCEDURE FreePort(VAR server: IP.Endpoint);
+VAR listener: TCP.Listener; address: IP.Address; port: INTEGER;
+BEGIN
+  ASSERT(IP.Parse("127.0.0.1", address)); ASSERT(IP.MakeEndpoint(address, 0, server));
+  ASSERT(TCP.Listen(listener, server, 1) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok);
+  ASSERT(TCP.CloseListener(listener) = IO.Ok); ASSERT(IP.MakeEndpoint(address, port, server))
+END FreePort;
+
+PROCEDURE Serve;
+VAR pool: Workers.Pool; result: Workers.Result; server: IP.Endpoint; text: STRING; i, id, at, count, sum: INTEGER;
+BEGIN
+  FreePort(server);
+  ASSERT(Workers.Open(pool, Processes) = Workers.Ok);
+  FOR i := 1 TO Processes DO ASSERT(Workers.Submit(pool, Text.Encode(IP.FormatEndpoint(server)), id) = Workers.Ok) END;
+  (* The pool moves only during its calls, so call it while the workers start. *)
+  WHILE ~Ask(server, Hello) DO ASSERT(Workers.Take(pool, Workers.AsFinished, 10, result) = Workers.Pending) END;
+  FOR i := 2 TO Clients DO ASSERT(Ask(server, Hello)) END;
+  (* Each Stop ends one worker, whichever gets it. *)
+  FOR i := 1 TO Processes DO
+    WHILE ~Ask(server, Stop) DO ASSERT(Workers.Take(pool, Workers.AsFinished, 10, result) = Workers.Pending) END;
+    ASSERT(Workers.NextFinished(pool, result) = Workers.Ok); ASSERT(result.status = Workers.Ok);
+    ASSERT(Text.Decode(result.answer, text, at) = 0); ASSERT(Text.ParseInt(text, count, at) = 0); INC(sum, count);
+    Say("a worker served " + text + " clients")
+  END;
+  ASSERT(Workers.Close(pool) = Workers.Ok); ASSERT(sum = Clients)
+END Serve;
+
+PROCEDURE IsLinux(): BOOLEAN;
+VAR file: Files.File; yes: BOOLEAN;
+BEGIN
+  yes := Files.OpenRead(file, "/proc/version") = IO.Ok;
+  IF yes THEN ASSERT(Files.Close(file) = IO.Ok) END
+RETURN yes
+END IsLinux;
+
+PROCEDURE main(): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Workers.Serve(ServeClients) THEN
+    IF IsLinux() THEN Serve ELSE Say("This example is for Linux: only there several workers can share one port."); status := 1 END
+  END
+RETURN status
+END main;
+END Main.

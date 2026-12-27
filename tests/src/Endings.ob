@@ -1,0 +1,296 @@
+(* Workers that die, hang or never start, time limits, closing, and the
+   death of the parent. *)
+MODULE Endings;
+IMPORT Pool := Workers, Kit, Jobs, Host, Text, Children := Process.Children;
+
+PROCEDURE Give(VAR p: Pool.Pool; job: BYTES): INTEGER;
+VAR id: INTEGER;
+BEGIN ASSERT(Pool.Submit(p, job, id) = Pool.Ok)
+RETURN id
+END Give;
+
+PROCEDURE Shut(VAR p: Pool.Pool);
+BEGIN
+  ASSERT(Pool.Close(p) = Pool.Ok);
+  ASSERT(Kit.Kids() = 0)
+END Shut;
+
+PROCEDURE Expect(VAR p: Pool.Pool; status: INTEGER; answer: STRING);
+VAR r: Pool.Result;
+BEGIN
+  ASSERT(Pool.Next(p, r) = Pool.Ok);
+  ASSERT(r.status = status);   (* as expected here *)
+  ASSERT(r.answer = Text.Encode(answer))
+END Expect;
+
+PROCEDURE ExpectLost(VAR p: Pool.Pool; code: INTEGER);
+VAR r: Pool.Result;
+BEGIN
+  ASSERT(Pool.Next(p, r) = Pool.Ok);
+  ASSERT(r.status = Pool.Lost);
+  ASSERT(r.code = code)
+END ExpectLost;
+
+(* Each job that kills its worker is lost once and never runs again. *)
+PROCEDURE During;
+VAR p: Pool.Pool; i, k, id: INTEGER;
+BEGIN
+  FOR k := 1 TO 2 DO
+    ASSERT(Pool.Open(p, k) = Pool.Ok);
+    id := Give(p, Jobs.Ask("=", "a"));
+    id := Give(p, Jobs.Ask("a", "assert" + Text.FromInt(k)));
+    id := Give(p, Jobs.Ask("t", ""));
+    id := Give(p, Jobs.Ask("k", "kill" + Text.FromInt(k)));
+    id := Give(p, Jobs.Ask("=", "b"));
+    Expect(p, Pool.Ok, "a"); ExpectLost(p, 1); ExpectLost(p, 2); ExpectLost(p, 256 + 9); Expect(p, Pool.Ok, "b");
+    ASSERT(Kit.Notes("assert" + Text.FromInt(k)) = 1);
+    ASSERT(Kit.Notes("kill" + Text.FromInt(k)) = 1);
+    (* More losses in a row than `restarts`: each took a job with it, so the pool goes on. *)
+    FOR i := 1 TO 12 DO id := Give(p, Jobs.Ask("t", "")) END;
+    id := Give(p, Jobs.Ask("=", "still"));
+    FOR i := 1 TO 12 DO ExpectLost(p, 2) END;
+    Expect(p, Pool.Ok, "still");
+    Shut(p)
+  END
+END During;
+
+PROCEDURE Retries;
+VAR p: Pool.Pool; o: Pool.Options; id: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.retries := 1;
+  ASSERT(Pool.OpenWith(p, 2, o) = Pool.Ok);
+  id := Give(p, Jobs.Ask("o", "second")); id := Give(p, Jobs.Ask("=", "x")); id := Give(p, Jobs.Ask("a", "twice"));
+  Expect(p, Pool.Ok, "second"); Expect(p, Pool.Ok, "x"); ExpectLost(p, 1);
+  ASSERT((Kit.Notes("second") = 2) & (Kit.Notes("twice") = 2));
+  Shut(p)
+END Retries;
+
+(* The worker dies while it has nothing to do. The next job notices nothing. *)
+PROCEDURE Between;
+VAR p: Pool.Pool; id, i: INTEGER; name: STRING;
+BEGIN
+  ASSERT(Pool.Open(p, 1) = Pool.Ok);
+  FOR i := 1 TO 8 DO
+    name := "idle" + Text.FromInt(i);
+    id := Give(p, Jobs.Ask("l", name));
+    Expect(p, Pool.Ok, name); Kit.Note(name + ".go");
+    ASSERT(Kit.Await(name, 1)); Kit.Pause(300);
+    id := Give(p, Jobs.Ask("=", "next")); Expect(p, Pool.Ok, "next")
+  END;
+  Shut(p)
+END Between;
+
+(* Workers that end before they are ready are not started forever. *)
+PROCEDURE Barren;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; k, i, id, starts: INTEGER; role: STRING;
+BEGIN
+  FOR k := 0 TO 2 DO
+    Pool.Defaults(o); role := "crash";
+    IF k = 1 THEN o.restarts := 0 ELSIF k = 2 THEN role := "forgot" END;
+    o.argument := role; starts := Kit.Notes(role);
+    ASSERT(Pool.OpenWith(p, 2, o) = Pool.Ok);
+    FOR i := 0 TO 2 DO id := Give(p, Jobs.Ask("=", "x")) END;
+    FOR i := 0 TO 2 DO
+      ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.job = i) & (r.status = Pool.NoWorkers))
+    END;
+    ASSERT(Pool.Next(p, r) = Pool.Empty);
+    starts := Kit.Notes(role) - starts;
+    ASSERT((starts >= 1) & (starts <= 2 + o.restarts));
+    id := Give(p, Jobs.Ask("=", "x"));
+    Expect(p, Pool.NoWorkers, "");
+    ASSERT(Kit.Notes(role) <= 2 + o.restarts + 7 * ORD(k = 1));
+    Shut(p)
+  END
+END Barren;
+
+(* The pool gives up after a bounded number of starts and a bounded time, and
+   later jobs start nothing more. A crash at start is known at once. A worker
+   that hangs takes startLimit, and grace at most. *)
+PROCEDURE GivesUp;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; k, i, id, workers, starts, from: INTEGER; role: STRING;
+BEGIN
+  FOR k := 0 TO 5 DO
+    workers := 1 + k DIV 2 * 2;                                     (* 1, 3 and 5 *)
+    Pool.Defaults(o); o.restarts := 3; o.argument := "crash";
+    IF ODD(k) THEN o.argument := "sleep"; o.startLimit := 1000; o.grace := 100 END;
+    (* Several that hang end in no certain order, so only without restarts is their number certain. *)
+    IF ODD(k) & (workers > 1) THEN o.restarts := 0 END;
+    role := o.argument; starts := Kit.Notes(role); from := Host.Monotonic();
+    ASSERT(Pool.OpenWith(p, workers, o) = Pool.Ok);
+    FOR i := 1 TO 20 DO id := Give(p, Jobs.Ask("=", "x")) END;
+    FOR i := 1 TO 20 DO
+      ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.status = Pool.NoWorkers)
+    END;
+    from := Host.Monotonic() - from; starts := Kit.Notes(role) - starts;
+    ASSERT(starts <= workers + o.restarts);
+    IF ODD(k) OR (workers = 1) THEN ASSERT(starts = workers + o.restarts) END;
+    (* Far below the 30 seconds of one startLimit, or the minute that a sleeper sleeps. *)
+    ASSERT(from < 20000000000);
+    IF ODD(k) THEN ASSERT(from >= 1000000000) END;
+    starts := Kit.Notes(role);
+    FOR i := 1 TO 200 DO id := Give(p, Jobs.Ask("=", "x")); Expect(p, Pool.NoWorkers, "") END;
+    ASSERT(Kit.Notes(role) = starts);
+    Shut(p)
+  END
+END GivesUp;
+
+PROCEDURE Hanging;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; i, id, from: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.timeLimit := 3000;
+  ASSERT(Pool.OpenWith(p, 2, o) = Pool.Ok);
+  id := Give(p, Jobs.Ask("h", "slow"));
+  FOR i := 1 TO 20 DO id := Give(p, Jobs.Ask("=", "quick")) END;
+  (* The others do not wait for the one that hangs. *)
+  FOR i := 1 TO 20 DO
+    ASSERT(Pool.NextFinished(p, r) = Pool.Ok); ASSERT((r.job > 0) & (r.status = Pool.Ok))
+  END;
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.job = 0) & (r.status = Pool.TimedOut));
+  id := Give(p, Jobs.Ask("=", "after")); Expect(p, Pool.Ok, "after");
+  Shut(p);
+  (* A worker that never becomes ready. *)
+  Pool.Defaults(o); o.argument := "sleep"; o.startLimit := 1000; o.restarts := 1;
+  from := Host.Monotonic();
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+  id := Give(p, Jobs.Ask("=", "x")); Expect(p, Pool.NoWorkers, "");
+  from := Host.Monotonic() - from; ASSERT((from >= 2000000000) & (from < 30000000000));
+  Shut(p)
+END Hanging;
+
+(* One worker never reads its large job. The pipe is full, and the others work on. The other
+   five jobs must be done before the time of the deaf one is up, so they are small, but more than a pipe holds. *)
+PROCEDURE Deaf;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; i, id: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := "deaf"; o.timeLimit := 10000;
+  ASSERT(Pool.OpenWith(p, 2, o) = Pool.Ok);
+  FOR i := 0 TO 5 DO id := Give(p, Jobs.Make("=", Jobs.Pattern(200000))) END;
+  FOR i := 1 TO 5 DO
+    ASSERT(Pool.NextFinished(p, r) = Pool.Ok);
+    IF r.status # Pool.Ok THEN Kit.Say(Pool.Explain(r)) END;
+    ASSERT(r.status = Pool.Ok)   (* the deaf one holds nobody up *)
+  END;
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.status = Pool.TimedOut);
+  Shut(p)
+END Deaf;
+
+(* Waiting takes no processor time: at most two hundredths of a second in five. *)
+PROCEDURE Asleep;
+VAR p: Pool.Pool; id: INTEGER; child: Children.Child; args: ARRAY 2 OF STRING; outcome: Children.Outcome;
+BEGIN
+  args[0] := "-c";
+  args[1] := "used() { if [ -r /proc/$PPID/stat ]; then sed 's/.*) //' /proc/$PPID/stat | awk '{ print $12 + $13 }'; else /bin/ps -o time= -p $PPID | /usr/bin/awk -F: '{ for (i = 1; i <= NF; i++) t = t * 60 + $i } END { print int(t * 100) }'; fi; }; a=$(used); sleep 5; b=$(used); n=$((b - a)); [ $n -lt 200 ] || n=200; exit $n";
+  ASSERT(Pool.Open(p, 1) = Pool.Ok);
+  id := Give(p, Jobs.Ask("s", "8000"));
+  ASSERT(Children.Start(child, "/bin/sh", args, 2) = Children.Ok);
+  Expect(p, Pool.Ok, "8000");
+  ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok);
+  ASSERT((Children.Kind(outcome) = Children.Exited) & (Children.Code(outcome) <= 2));
+  Shut(p)
+END Asleep;
+
+(* Nothing of a job goes on once its result says that it was ended. *)
+PROCEDURE Gone;
+VAR p: Pool.Pool; r: Pool.Result; o: Pool.Options; id: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := Kit.Unique("gone");
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+  id := Give(p, Jobs.Ask("h", "gone"));
+  WHILE Kit.Notes("gone") = 0 DO ASSERT(Pool.Take(p, Pool.InOrder, 10, r) = Pool.Pending) END;
+  ASSERT(Kit.Alive(o.argument) = 1);
+  ASSERT(Pool.Cancel(p, id) = Pool.Ok);
+  Expect(p, Pool.Cancelled, "");
+  ASSERT(Kit.Alive(o.argument) = 0);
+  Shut(p)
+END Gone;
+
+(* A separate worker program that ignores Terminate. Only Kill ends it. *)
+PROCEDURE Stubborn;
+VAR p: Pool.Pool; r: Pool.Result; o: Pool.Options; id, from: INTEGER;
+BEGIN
+  ASSERT(Kit.Shell("printf '#!/bin/sh\\ntrap \"\" TERM\\nexec \"%s\" \"$1\"\\n' \"$1\" >stubborn && /bin/chmod +x stubborn",
+                   Kit.Program()) = 0);
+  Pool.Defaults(o); o.program := "./stubborn"; o.grace := 300;
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+  id := Give(p, Jobs.Ask("=", "separate")); Expect(p, Pool.Ok, "separate");
+  id := Give(p, Jobs.Ask("h", "stubborn.note"));
+  WHILE Kit.Notes("stubborn.note") = 0 DO ASSERT(Pool.Take(p, Pool.InOrder, 10, r) = Pool.Pending) END;
+  from := Host.Monotonic();
+  ASSERT(Pool.Cancel(p, id) = Pool.Ok); Expect(p, Pool.Cancelled, "");
+  from := Host.Monotonic() - from;
+  (* Terminate, the grace, Kill. *)
+  ASSERT(from >= 300000000); ASSERT(from < 30000000000);
+  id := Give(p, Jobs.Ask("h", "stubborn.note"));
+  WHILE Kit.Notes("stubborn.note") = 1 DO ASSERT(Pool.Take(p, Pool.InOrder, 10, r) = Pool.Pending) END;
+  from := Host.Monotonic();
+  Shut(p); from := Host.Monotonic() - from;
+  (* The end of input, Terminate, Kill, and the grace twice. *)
+  ASSERT(from >= 600000000);
+  ASSERT(from < 30000000000)
+END Stubborn;
+
+(* Close lets a running job end by itself within the grace. "ended" is noted
+   after Serve has returned. *)
+PROCEDURE Polite;
+VAR p: Pool.Pool; r: Pool.Result; o: Pool.Options; id: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := "note-end"; o.grace := 60000;
+  ASSERT(Pool.OpenWith(p, 2, o) = Pool.Ok);
+  id := Give(p, Jobs.Ask("w", "polite")); id := Give(p, Jobs.Ask("=", "x"));
+  ASSERT(Pool.NextFinished(p, r) = Pool.Ok); ASSERT(r.job = 1);
+  ASSERT(Kit.Await("polite.begun", 1)); Kit.Note("polite");
+  Shut(p);
+  ASSERT(Kit.Notes("ended") = 2);
+  ASSERT(Pool.Next(p, r) = Pool.Closed)
+END Polite;
+
+(* The program whose death Orphans watches: idle workers and a busy one. It is killed, or ends by a trap of its own. *)
+PROCEDURE Doomed*(tag: STRING; trap: BOOLEAN);
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; id: INTEGER; how: STRING;
+BEGIN
+  how := "doomed"; IF trap THEN how := "trapped" END;
+  Pool.Defaults(o); o.argument := tag;
+  ASSERT(Pool.OpenWith(p, 3, o) = Pool.Ok);
+  id := Give(p, Jobs.Ask("w", how + ".orphan"));
+  id := Give(p, Jobs.Ask("s", "300")); id := Give(p, Jobs.Ask("s", "300"));
+  ASSERT(Pool.NextFinished(p, r) = Pool.Ok); ASSERT(Pool.NextFinished(p, r) = Pool.Ok);
+  Kit.Note(how + ".ready"); ASSERT(~trap);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(FALSE)
+END Doomed;
+
+PROCEDURE Orphans(how: STRING);
+VAR child: Children.Child; args: ARRAY 2 OF STRING; outcome: Children.Outcome; tag: STRING; until: INTEGER;
+BEGIN
+  tag := Kit.Unique("orphans"); args[0] := how; args[1] := tag;
+  ASSERT(Children.Start(child, Kit.Program(), args, 2) = Children.Ok);
+  ASSERT(Kit.Await(how + ".ready", 1)); ASSERT(Kit.Await(how + ".orphan.begun", 1));
+  IF how = "doomed" THEN
+    ASSERT(Kit.Alive(tag) = 4);                                     (* the program and three workers *)
+    ASSERT(Children.Kill(child) = Children.Ok)
+  END;
+  ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok);
+  (* The idle ones go at once, the busy one when its job is done. *)
+  until := Host.Monotonic() + 60000000000;
+  WHILE (Kit.Alive(tag) > 1) & (Host.Monotonic() < until) DO Kit.Pause(20) END;
+  ASSERT(Kit.Alive(tag) = 1);
+  Kit.Note(how + ".orphan");
+  WHILE (Kit.Alive(tag) > 0) & (Host.Monotonic() < until) DO Kit.Pause(20) END;
+  ASSERT(Kit.Alive(tag) = 0)
+END Orphans;
+
+PROCEDURE All*;
+BEGIN
+  During; Kit.Died("During", 30);
+  Retries; Kit.Died("Retries", 3);
+  Between; Kit.Died("Between", 8);
+  Barren; Kit.Died("Barren", 0);
+  GivesUp; Kit.Died("GivesUp", 12);
+  Hanging; Kit.Died("Hanging", 3);
+  Deaf; Kit.Died("Deaf", 1);
+  Asleep; Kit.Died("Asleep", 0);
+  Gone; Kit.Died("Gone", 1);
+  Stubborn; Kit.Died("Stubborn", 2);
+  Polite; Kit.Died("Polite", 0);
+  Orphans("doomed"); Orphans("trapped"); Kit.Died("Orphans", 2)
+END All;
+END Endings.

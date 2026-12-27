@@ -1,0 +1,93 @@
+(* The CRC-32 of every file in a folder and in the folders below it, in the order in which they were found.
+
+     oberon run --member examples/files -- FOLDER [WORKERS]
+
+   A job is the name of a file, so only names and sums go through the pool. It gives new names while it takes results, and so holds no
+   more than a few hundred of them, however many files there are. *)
+MODULE Main;
+IMPORT Workers, CRC32 := Hash.CRC32, IO, Files := IO.Files, D := IO.Directories, Console := IO.Console, Process, Text, Fmt := Text.Fmt;
+
+VAR piece: ARRAY 65536 OF BYTE;
+
+(* Eight digits, with zeros in front. *)
+PROCEDURE Digits(sum: INTEGER): STRING;
+VAR style: Fmt.Style; text: STRING;
+BEGIN
+  Fmt.Default(style); style.width := 8; style.fill := "0"; ASSERT(Fmt.Int(sum, 16, style, text) = Fmt.Ok)
+RETURN text
+END Digits;
+
+(* In a worker: the sum of one file. A file that cannot be read makes the job Failed, and the others go on. *)
+PROCEDURE Sum(job: BYTES; VAR answer: BYTES): INTEGER;
+VAR path: STRING; f: Files.File; state: CRC32.State; at, n, status: INTEGER;
+BEGIN
+  ASSERT(Text.Decode(job, path, at) = 0);
+  status := Files.OpenRead(f, path);
+  IF status = IO.Ok THEN
+    REPEAT
+      status := Files.ReadSome(f, piece, 0, LEN(piece), n);
+      IF status = IO.Ok THEN ASSERT(CRC32.Update(state, piece, 0, n)) END
+    UNTIL status # IO.Ok;
+    ASSERT(Files.Close(f) = IO.Ok)
+  END;
+  IF status = IO.End THEN answer := Text.Encode(Digits(CRC32.Value(state)) + "  " + path); status := Workers.Ok
+  ELSE answer := Text.Encode(path + " cannot be read"); status := Workers.Failed
+  END
+RETURN status
+END Sum;
+
+(* Print the next result. FALSE if there is none. *)
+PROCEDURE Print(VAR pool: Workers.Pool; VAR bad: INTEGER): BOOLEAN;
+VAR result: Workers.Result; line: STRING; status, at: INTEGER;
+BEGIN
+  status := Workers.Next(pool, result);
+  IF status = Workers.Ok THEN
+    IF result.status = Workers.Ok THEN ASSERT(Text.Decode(result.answer, line, at) = 0)
+    ELSE line := Workers.Explain(result); INC(bad)
+    END;
+    ASSERT(Console.PrintLine(line) = IO.Ok)
+  ELSE ASSERT(status = Workers.Empty)
+  END
+RETURN status = Workers.Ok
+END Print;
+
+(* Returns how many files have no sum. *)
+PROCEDURE SumAll(folder: STRING; workers: INTEGER): INTEGER;
+VAR pool: Workers.Pool; o: Workers.Options; c: D.Cursor; limits: D.Limits; entry: D.Entry; job: BYTES; id, bad, status: INTEGER;
+BEGIN
+  Workers.Defaults(o); o.jobs := 256;
+  ASSERT(Workers.OpenWith(pool, workers, o) = Workers.Ok);
+  limits.maxDepth := 64; limits.maxEntries := 10000000; limits.maxPathBytes := 4096;
+  ASSERT(D.Walk(c, folder, limits) = IO.Ok);
+  WHILE D.Next(c, entry) DO
+    IF entry.kind = D.Regular THEN
+      job := Text.Encode(folder + "/" + entry.relative);
+      status := Workers.Submit(pool, job, id);
+      WHILE status = Workers.Full DO ASSERT(Print(pool, bad)); status := Workers.Submit(pool, job, id) END;
+      ASSERT(status = Workers.Ok)
+    END
+  END;
+  IF D.Status(c) # IO.End THEN ASSERT(Console.PrintLine("not all of the folder could be read") = IO.Ok); INC(bad) END;
+  ASSERT(D.Close(c) = IO.Ok);
+  WHILE Print(pool, bad) DO END;
+  ASSERT(Workers.Close(pool) = Workers.Ok)
+RETURN bad
+END SumAll;
+
+PROCEDURE Start(): INTEGER;
+VAR folder, text: STRING; workers, at, exit: INTEGER;
+BEGIN
+  workers := 4;
+  IF Process.Argument(0, folder) # Process.Ok THEN folder := "." END;
+  IF Process.Argument(1, text) = Process.Ok THEN ASSERT(Text.ParseInt(text, workers, at) = 0) END;
+  IF SumAll(folder, workers) > 0 THEN exit := 1 END
+RETURN exit
+END Start;
+
+PROCEDURE main(): INTEGER;
+VAR exit: INTEGER;
+BEGIN
+  IF ~Workers.Serve(Sum) THEN exit := Start() END
+RETURN exit
+END main;
+END Main.

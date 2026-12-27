@@ -1,0 +1,146 @@
+(* What the tests share: notes in files, pauses, and a look at the
+   processes and descriptors that the test itself holds. *)
+MODULE Kit;
+IMPORT IO, Files := IO.Files, D := IO.Directories, Console := IO.Console, Children := Process.Children,
+       Process, Host, E := Host.Events, Text;
+
+VAR program: STRING; died, seen, mistakes: INTEGER;
+
+PROCEDURE Program*(): STRING;
+BEGIN
+  IF program = "" THEN ASSERT(Process.ProgramName(program) = Process.Ok) END
+RETURN program
+END Program;
+
+PROCEDURE Say*(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Say;
+
+PROCEDURE Pause*(millis: INTEGER);
+VAR set: E.Handle; until, cookie, flags, rc: INTEGER;
+BEGIN
+  ASSERT(E.Create(set) = 0);
+  until := Host.Monotonic() + millis * 1000000;
+  WHILE Host.Monotonic() < until DO rc := E.Wait(set, millis, cookie, flags) END;
+  ASSERT(E.Close(set) = 0)
+END Pause;
+
+(* A note is one byte more in a file, so notes can be counted. *)
+PROCEDURE Note*(name: STRING);
+VAR f: Files.File; n: INTEGER; one: ARRAY 1 OF BYTE;
+BEGIN
+  ASSERT(Files.OpenAppend(f, name) = IO.Ok);
+  ASSERT(Files.WriteSome(f, one, 0, 1, n) = IO.Ok);
+  ASSERT(Files.Close(f) = IO.Ok)
+END Note;
+
+PROCEDURE Notes*(name: STRING): INTEGER;
+VAR f: Files.File; n: INTEGER;
+BEGIN
+  IF Files.OpenRead(f, name) = IO.Ok THEN
+    ASSERT(Files.Size(f, n) = IO.Ok); ASSERT(Files.Close(f) = IO.Ok)
+  END
+RETURN n
+END Notes;
+
+(* TRUE for the first process that asks, FALSE for all others. *)
+PROCEDURE Claim*(name: STRING): BOOLEAN;
+VAR f: Files.File; first: BOOLEAN;
+BEGIN
+  first := Files.Create(f, name + ".claimed") = IO.Ok;
+  IF first THEN ASSERT(Files.Close(f) = IO.Ok) END
+RETURN first
+END Claim;
+
+(* Wait for so many notes. A minute without them is a failure. *)
+PROCEDURE Await*(name: STRING; count: INTEGER): BOOLEAN;
+VAR until: INTEGER;
+BEGIN
+  until := Host.Monotonic() + 60000000000;
+  WHILE (Notes(name) < count) & (Host.Monotonic() < until) DO Pause(5) END
+RETURN Notes(name) >= count
+END Await;
+
+(* Every copy of this program notes when it begins and when it ends in the
+   normal way. The others were killed or trapped, and leave no heap report.
+   Each test says how many of its copies those are. A wrong number is told at
+   once and fails the program at its end, so that a test which looks for the
+   reason still runs. *)
+PROCEDURE Begin*;
+BEGIN Note("copies.begun")
+END Begin;
+
+PROCEDURE End*;
+BEGIN Note("copies.ended")
+END End;
+
+PROCEDURE Died*(test: STRING; count: INTEGER);
+VAR now: INTEGER;
+BEGIN
+  now := Notes("copies.begun") - Notes("copies.ended") - 1;        (* this program goes on *)
+  IF now - seen # count THEN
+    Say(test + ": " + Text.FromInt(now - seen) + " died, not " + Text.FromInt(count)); INC(mistakes)
+  END;
+  seen := now; INC(died, count)
+END Died;
+
+(* How many tests were wrong about it. *)
+PROCEDURE Mistakes*(): INTEGER;
+RETURN mistakes
+END Mistakes;
+
+PROCEDURE AllDied*(): INTEGER;
+RETURN died
+END AllDied;
+
+(* Run a line of shell and return its exit status. $1 is the text given. *)
+PROCEDURE Shell*(line, text: STRING): INTEGER;
+VAR child: Children.Child; args: ARRAY 4 OF STRING; outcome: Children.Outcome;
+BEGIN
+  args[0] := "-c"; args[1] := line; args[2] := "sh"; args[3] := text;
+  ASSERT(Children.Start(child, "/bin/sh", args, 4) = Children.Ok);
+  ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok);
+  ASSERT(Children.Kind(outcome) = Children.Exited)
+RETURN Children.Code(outcome)
+END Shell;
+
+(* Remove what an earlier run left in this folder, so that the tests can run again. Its first note tells that there was one: without it,
+   nothing is removed. Only names that the tests write are removed. *)
+PROCEDURE Fresh*;
+BEGIN
+  IF Notes("copies.begun") > 0 THEN
+    ASSERT(Shell("for n in 1 2 3 4 5 6 7 8; do rm -f idle$n idle$n.go assert$n kill$n; done; "
+      + "for n in order polite queue doomed trapped; do rm -f $n $n.begun $n.ready $n.orphan $n.orphan.begun; done; "
+      + "rm -f order.third cancel crash deaf.claimed ended forgot gone never quits ran second shot sleep slow twice; "
+      + "rm -f stubborn stubborn.note narrow suite-by-name early/suite-by-name empty/copies.begun empty/copies.ended; "
+      + "for d in early empty; do if [ -d $d ]; then rmdir $d || exit 1; fi; done; rm -f copies.ended copies.begun", "") = 0)
+  END
+END Fresh;
+
+(* Processes whose parent is this program, zombies too, without the shell that counts. *)
+PROCEDURE Kids*(): INTEGER;
+RETURN Shell("n=$(/bin/ps -axo pid=,ppid= | /usr/bin/awk -v p=$PPID -v me=$$ '$2 == p && $1 != me' | wc -l); exit $n", "")
+END Kids;
+
+(* Processes anywhere with this text in their arguments. Take a text that
+   only this test uses. *)
+PROCEDURE Alive*(text: STRING): INTEGER;
+RETURN Shell("n=$(/bin/ps -axww -o pid=,args= | /usr/bin/grep -F -e \"$1\" | /usr/bin/grep -v -e grep -e 'sh -c' | wc -l); exit $n", text)
+END Alive;
+
+(* Descriptors that this program holds open. *)
+PROCEDURE Descriptors*(): INTEGER;
+VAR c: D.Cursor; entry: D.Entry; n: INTEGER;
+BEGIN
+  (* On Linux /dev/fd is a link, which Open refuses by design. *)
+  IF D.Open(c, "/proc/self/fd") # IO.Ok THEN ASSERT(D.Open(c, "/dev/fd") = IO.Ok) END;
+  WHILE D.Next(c, entry) DO INC(n) END;
+  ASSERT(D.Close(c) = IO.Ok)
+RETURN n
+END Descriptors;
+
+(* A text that no other run uses. *)
+PROCEDURE Unique*(name: STRING): STRING;
+RETURN name + "-" + Text.FromInt(Host.Monotonic())
+END Unique;
+END Kit.

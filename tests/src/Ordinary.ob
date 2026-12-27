@@ -1,0 +1,426 @@
+(* Healthy workers: sizes, order, limits, the queue, cancelling. *)
+MODULE Ordinary;
+IMPORT Pool := Workers, Kit, Jobs, Text;
+
+VAR many: ARRAY 10000 OF BYTES; answers: ARRAY 10000 OF Pool.Result;
+
+PROCEDURE Give(VAR p: Pool.Pool; job: BYTES): INTEGER;
+VAR id: INTEGER;
+BEGIN ASSERT(Pool.Submit(p, job, id) = Pool.Ok)
+RETURN id
+END Give;
+
+PROCEDURE Shut*(VAR p: Pool.Pool);
+BEGIN
+  ASSERT(Pool.Close(p) = Pool.Ok);
+  ASSERT(Kit.Kids() = 0)   (* every worker was collected *)
+END Shut;
+
+(* Take has two numbers side by side. Whoever exchanges them is told, with every time that is allowed. *)
+PROCEDURE Exchanged(VAR p: Pool.Pool);
+VAR order, millis: ARRAY 8 OF INTEGER; r: Pool.Result; i, k: INTEGER;
+BEGIN
+  order[0] := Pool.InOrder; order[1] := Pool.AsFinished; r.job := 77;
+  millis[0] := Pool.Forever; millis[1] := 0; millis[2] := 1; millis[3] := 2; millis[4] := 101; millis[5] := 102; millis[6] := 1000;
+  millis[7] := Pool.MaxMillis;
+  FOR i := 0 TO 1 DO
+    FOR k := 0 TO 7 DO
+      ASSERT(order[i] # millis[k]);
+      ASSERT(Pool.Take(p, millis[k], order[i], r) = Pool.Invalid);   (* exchanged *)
+      ASSERT(Pool.Take(p, order[i], millis[k], r) = Pool.Empty)
+    END;
+    ASSERT(Pool.Take(p, order[i], order[1 - i], r) = Pool.Invalid)
+  END;
+  ASSERT(r.job = 77)
+END Exchanged;
+
+PROCEDURE Refusals;
+VAR p, q, never: Pool.Pool; o: Pool.Options; r: Pool.Result; id, i: INTEGER;
+
+  PROCEDURE Refused(status: INTEGER);
+  BEGIN
+    ASSERT(Pool.OpenWith(p, 1, o) = status); Pool.Defaults(o);
+    ASSERT(Pool.Close(p) = Pool.Closed)
+  END Refused;
+BEGIN
+  ASSERT(~Pool.IsWorker()); ASSERT(Pool.Argument() = "");
+  ASSERT(Pool.Open(p, 0) = Pool.Invalid);
+  ASSERT(Pool.Open(p, -1) = Pool.Invalid);
+  ASSERT(Pool.Open(p, Pool.MaxWorkers + 1) = Pool.Invalid);
+  Pool.Defaults(o);
+  o.jobs := 0; Refused(Pool.Invalid);
+  o.jobBytes := -1; Refused(Pool.Invalid);
+  o.answerBytes := -1; Refused(Pool.Invalid);
+  o.timeLimit := 0; Refused(Pool.Invalid);
+  o.timeLimit := Pool.MaxMillis + 1; Refused(Pool.Invalid);
+  o.startLimit := 0; Refused(Pool.Invalid);
+  o.grace := -1; Refused(Pool.Invalid);
+  o.retries := -1; Refused(Pool.Invalid);
+  o.restarts := -1; Refused(Pool.Invalid);
+  o.argument := "a\0b"; Refused(Pool.Invalid);
+  o.program := "./a\0b"; Refused(Pool.Invalid);
+  o.program := "./no-such-program"; Refused(Pool.CannotStart);
+
+  (* A pool that was never opened. *)
+  id := 5; r.job := 77;
+  ASSERT(Pool.Submit(never, many[0], id) = Pool.Closed); ASSERT(id = 5);
+  ASSERT(Pool.Next(never, r) = Pool.Closed); ASSERT(r.job = 77);
+  ASSERT(Pool.Cancel(never, 0) = Pool.Closed);
+  ASSERT(Pool.Run(never, many, 1, answers) = Pool.Closed);
+
+  (* A copy names the same pool, and nothing can be closed twice. *)
+  ASSERT(Pool.Open(p, 1) = Pool.Ok);
+  ASSERT(Pool.Open(p, 1) = Pool.Busy);
+  q := p;
+  ASSERT(Pool.Submit(q, Jobs.Ask("=", "copy"), id) = Pool.Ok); ASSERT(id = 0);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("copy"));
+  ASSERT(Pool.Next(q, r) = Pool.Empty); ASSERT(r.answer = Text.Encode("copy"));
+  ASSERT(Pool.Close(p) = Pool.Ok);
+  ASSERT(Pool.Close(q) = Pool.Closed);
+  ASSERT(Pool.Close(p) = Pool.Closed);
+  ASSERT(Pool.Submit(q, many[0], id) = Pool.Closed);
+  ASSERT(Pool.Open(p, 1) = Pool.Ok);
+  ASSERT(Pool.Next(q, r) = Pool.Closed);
+  Exchanged(p);
+  ASSERT(Pool.Take(p, Pool.InOrder, -2, r) = Pool.Invalid);
+  ASSERT(Pool.Take(p, Pool.InOrder, Pool.MaxMillis + 1, r) = Pool.Invalid);
+  ASSERT(Pool.Take(p, Pool.AsFinished, 0, r) = Pool.Empty);
+  Shut(p);
+  FOR i := Pool.Ok TO Pool.Printed DO ASSERT(Pool.Describe(i) # Pool.Describe(-1)) END
+END Refusals;
+
+PROCEDURE Sizes;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; job: BYTES; n, id, k: INTEGER; size: ARRAY 11 OF INTEGER;
+BEGIN
+  Pool.Defaults(o); o.jobBytes := 1000; o.answerBytes := 500;
+  ASSERT(Pool.OpenWith(p, 2, o) = Pool.Ok);
+  ASSERT(Pool.Submit(p, job, id) = Pool.Ok);                        (* 0 bytes, both ways *)
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.status = Pool.Ok) & (LEN(r.answer) = 0));
+  size[0] := 0; size[1] := 1; size[2] := 2; size[3] := 31; size[4] := 32; size[5] := 33;
+  size[6] := 255; size[7] := 256; size[8] := 257; size[9] := 499; size[10] := 500;
+  FOR k := 0 TO 10 DO
+    id := Give(p, Jobs.Make("=", Jobs.Pattern(size[k])));
+    ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.job = id) & (r.status = Pool.Ok));
+    ASSERT(r.answer = Jobs.Pattern(size[k]))
+  END;
+  (* Both sides of both limits, and the same worker goes on. *)
+  id := Give(p, Jobs.Make("n500", job));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.status = Pool.Ok) & (LEN(r.answer) = 500));
+  id := Give(p, Jobs.Make("n501", job));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.status = Pool.AnswerTooLarge);
+  ASSERT((r.code = 501) & (LEN(r.answer) = 0));
+  id := Give(p, Jobs.Make("=", Jobs.Pattern(999)));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.status = Pool.AnswerTooLarge) & (r.code = 999));
+  n := id;
+  ASSERT(Pool.Submit(p, Jobs.Pattern(1001), n) = Pool.TooLarge); ASSERT(n = id);
+  ASSERT(Pool.Next(p, r) = Pool.Empty);
+  id := Give(p, Jobs.Ask("=", "still here")); ASSERT(id = n + 1);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("still here"));
+  Shut(p);
+  (* No limit is too large, and no memory is taken for it. *)
+  o.jobBytes := 9223372036854775807; o.answerBytes := 9223372036854775807;
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok); id := Give(p, Jobs.Ask("=", "large"));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("large"));
+  Shut(p);
+  (* Limits of nothing at all. *)
+  o.jobBytes := 0; o.answerBytes := 0;
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+  ASSERT(Pool.Submit(p, Jobs.Pattern(1), id) = Pool.TooLarge);
+  id := Give(p, job);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.status = Pool.Ok);
+  Shut(p)
+END Sizes;
+
+(* All results in one text. Some jobs take longer, some fail, one dies. *)
+PROCEDURE Transcript(workers: INTEGER): STRING;
+VAR p: Pool.Pool; r: Pool.Result; all: STRING; i, id: INTEGER; b: BYTES;
+BEGIN
+  ASSERT(Pool.Open(p, workers) = Pool.Ok);
+  FOR i := 0 TO 79 DO
+    IF i = 40 THEN b := Jobs.Ask("t", "")
+    ELSIF i MOD 9 = 4 THEN b := Jobs.Ask("f", "no " + Text.FromInt(i))
+    ELSIF i MOD 4 = 0 THEN b := Jobs.Ask("s", Text.FromInt(12 - i DIV 8))
+    ELSE b := Jobs.Ask("=", Text.FromInt(i * i)) END;
+    id := Give(p, b)
+  END;
+  WHILE Pool.Next(p, r) = Pool.Ok DO all := all + (Pool.Explain(r) + " [" + Text.FromInt(LEN(r.answer)) + "]\n") END;
+  Shut(p)
+RETURN all
+END Transcript;
+
+PROCEDURE SameForAll;
+VAR one: STRING;
+BEGIN
+  one := Transcript(1);
+  ASSERT(LEN(one) > 1000);
+  ASSERT(Transcript(2) = one);
+  ASSERT(Transcript(4) = one);
+  ASSERT(Transcript(8) = one)
+END SameForAll;
+
+(* Job 0 waits for a note that is only written once the others are done. The
+   note of job 3 shows that the pool already had the answer of job 2. *)
+PROCEDURE Orders;
+VAR p: Pool.Pool; r: Pool.Result; id: INTEGER;
+BEGIN
+  ASSERT(Pool.Open(p, 2) = Pool.Ok);
+  id := Give(p, Jobs.Ask("w", "order")); id := Give(p, Jobs.Ask("=", "quick"));
+  ASSERT(Pool.NextFinished(p, r) = Pool.Ok); ASSERT(r.job = 1);   (* the quick one first *)
+  id := Give(p, Jobs.Ask("=", "second")); id := Give(p, Jobs.Ask("N", "order.third"));
+  WHILE Kit.Notes("order.third") = 0 DO ASSERT(Pool.Take(p, Pool.InOrder, 20, r) = Pool.Pending) END;
+  ASSERT(Pool.Cancel(p, 2) = Pool.Finished);                        (* and it keeps its result *)
+  ASSERT(Pool.Take(p, Pool.InOrder, 0, r) = Pool.Pending); ASSERT(r.job = 1);
+  Kit.Note("order");
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.job = 0) & (r.answer = Text.Encode("order")));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.job = 2) & (r.status = Pool.Ok)); ASSERT(r.answer = Text.Encode("second"));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.job = 3);
+  ASSERT(Pool.Next(p, r) = Pool.Empty);
+  Shut(p)
+END Orders;
+
+PROCEDURE Many;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; i, id: INTEGER; few: ARRAY 2 OF Pool.Result;
+BEGIN
+  FOR i := 0 TO LEN(many) - 1 DO many[i] := Jobs.Ask("=", Text.FromInt(i)) END;
+  Pool.Defaults(o); o.answerBytes := 1000;
+  ASSERT(Pool.OpenWith(p, 8, o) = Pool.Ok);
+  ASSERT(Pool.Run(p, many, LEN(many), answers) = Pool.Ok);
+  FOR i := 0 TO LEN(many) - 1 DO
+    ASSERT((answers[i].job = i) & (answers[i].status = Pool.Ok));
+    ASSERT(answers[i].answer = Text.Encode(Text.FromInt(i)))
+  END;
+  ASSERT(Pool.Run(p, many, 0, answers) = Pool.Ok);
+  ASSERT(Pool.Run(p, many, -1, answers) = Pool.Invalid);
+  ASSERT(Pool.Run(p, many, LEN(many) + 1, answers) = Pool.Invalid);
+  ASSERT(Pool.Run(p, many, 3, few) = Pool.NoSpace);
+  (* The status of the first job that is not Ok, and every result. *)
+  many[2] := Jobs.Ask("f", "bad input"); many[5] := Jobs.Ask("n", "1001");
+  ASSERT(Pool.Run(p, many, 9, answers) = Pool.Failed);
+  ASSERT((answers[1].status = Pool.Ok) & (answers[8].status = Pool.Ok));
+  ASSERT((answers[2].status = Pool.Failed) & (answers[2].code = 7));
+  ASSERT(answers[2].answer = Text.Encode("bad input"));
+  ASSERT(Pool.Explain(answers[2]) = "job 10002: the work reported a failure, status 7: bad input");
+  ASSERT(answers[5].status = Pool.AnswerTooLarge);
+  id := Give(p, Jobs.Ask("m", ""));
+  ASSERT(Pool.Run(p, many, 1, answers) = Pool.Busy);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.status = Pool.Failed) & (r.code = -9223372036854775807 - 1));
+  Shut(p)
+END Many;
+
+(* As many workers as there may be, all at once. *)
+PROCEDURE Crowd;
+VAR p: Pool.Pool; o: Pool.Options; i, before: INTEGER;
+BEGIN
+  before := Kit.Descriptors();
+  FOR i := 0 TO 255 DO many[i] := Jobs.Ask("s", "20") END;
+  Pool.Defaults(o); o.grace := 60000;                              (* a busy computer needs time to end them all *)
+  ASSERT(Pool.OpenWith(p, Pool.MaxWorkers, o) = Pool.Ok);
+  ASSERT(Pool.Run(p, many, 256, answers) = Pool.Ok);
+  (* LIMITS.md: a program may hold 256 on a Mac when nobody says otherwise. *)
+  ASSERT(Kit.Descriptors() - before <= 3 * Pool.MaxWorkers + 1);
+  Shut(p)
+END Crowd;
+
+PROCEDURE Queue;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; id: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.jobs := 3;
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+  id := Give(p, Jobs.Ask("w", "queue")); id := Give(p, Jobs.Ask("=", "b")); id := Give(p, Jobs.Ask("=", "c"));
+  ASSERT(id = 2);
+  ASSERT(Pool.Submit(p, Jobs.Ask("=", "d"), id) = Pool.Full); ASSERT(id = 2);   (* refused *)
+  ASSERT(Pool.Submit(p, Jobs.Ask("=", "d"), id) = Pool.Full); ASSERT(id = 2);
+  Kit.Note("queue");
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.job = 0);
+  id := Give(p, Jobs.Ask("=", "d")); ASSERT(id = 3);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("b"));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("c"));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("d"));
+  ASSERT(Pool.Next(p, r) = Pool.Empty);
+  Shut(p)
+END Queue;
+
+PROCEDURE Cancelling;
+VAR p: Pool.Pool; r: Pool.Result; hang, waiting, last: INTEGER;
+BEGIN
+  ASSERT(Pool.Open(p, 1) = Pool.Ok);
+  hang := Give(p, Jobs.Ask("h", "cancel")); waiting := Give(p, Jobs.Ask("a", "never")); last := Give(p, Jobs.Ask("=", "x"));
+  ASSERT(Pool.Cancel(p, -1) = Pool.Unknown); ASSERT(Pool.Cancel(p, 3) = Pool.Unknown);
+  ASSERT(Pool.Cancel(p, waiting) = Pool.Ok); ASSERT(Pool.Cancel(p, waiting) = Pool.Finished);
+  WHILE Kit.Notes("cancel") = 0 DO ASSERT(Pool.Take(p, Pool.InOrder, 10, r) = Pool.Pending) END;
+  ASSERT(Pool.Cancel(p, hang) = Pool.Ok);
+  (* Still leaving, so not Finished. *)
+  ASSERT(Pool.Cancel(p, hang) = Pool.Ok);   (* not Finished *)
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.job = hang) & (r.status = Pool.Cancelled));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.job = waiting) & (r.status = Pool.Cancelled));
+  ASSERT(Kit.Notes("never") = 0);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.job = last) & (r.status = Pool.Ok));
+  ASSERT(Pool.Cancel(p, last) = Pool.Unknown);
+  Shut(p)
+END Cancelling;
+
+(* Large jobs and large answers cross each other in every pipe, and most answers have another size than their job: the same bytes,
+   twice the bytes, a sum of them, or many bytes for a small job. The header goes with 4096 bytes at most, a body in blocks of 64 KiB, so many
+   sizes are around these. A second pool has jobs with the numbers and sizes of the first one's. *)
+PROCEDURE Crossing;
+CONST Count = 48;
+VAR p, q: Pool.Pool; o: Pool.Options; jobs: ARRAY Count OF BYTES; results: ARRAY Count OF Pool.Result; r: Pool.Result; body: BYTES;
+    size: ARRAY 12 OF INTEGER; i, id: INTEGER;
+
+  (* The size includes the first byte of the job, which says what to do. *)
+  PROCEDURE Body(i: INTEGER): BYTES;
+  RETURN Jobs.Stamped(i, size[i DIV 4] - 1)
+  END Body;
+
+  PROCEDURE Expected(i: INTEGER; body: BYTES): BYTES;
+  VAR answer: BYTES;
+  BEGIN
+    CASE i MOD 4 OF 0: answer := body | 1: answer := body + body | 2: answer := Text.Encode(Text.FromInt(Jobs.Sum(body)))
+    | 3: answer := Jobs.Stamped(i, 3000000 - i) END
+  RETURN answer
+  END Expected;
+BEGIN
+  size[0] := 4096; size[1] := 4097; size[2] := 4098; size[3] := 65535; size[4] := 65536; size[5] := 65537;
+  size[6] := 65538; size[7] := 131072; size[8] := 131073; size[9] := 32769; size[10] := 2500000; size[11] := 5000000;
+  FOR i := 0 TO Count - 1 DO
+    CASE i MOD 4 OF 0: jobs[i] := Jobs.Make("=", Body(i)) | 1: jobs[i] := Jobs.Make("d", Body(i)) | 2: jobs[i] := Jobs.Make("c", Body(i))
+    | 3: jobs[i] := Jobs.Ask("b", Text.FromInt(i) + " " + Text.FromInt(3000000 - i)) END
+  END;
+  Pool.Defaults(o); o.timeLimit := 120000;                          (* a block that is missing would be waited for *)
+  ASSERT(Pool.OpenWith(p, 4, o) = Pool.Ok);
+  i := Pool.Run(p, jobs, Count, results);
+  FOR i := 0 TO Count - 1 DO
+    IF results[i].status # Pool.Ok THEN Kit.Say(Pool.Explain(results[i])) END;
+    ASSERT(results[i].status = Pool.Ok);   (* every block arrived *)
+    body := Expected(i, Body(i));
+    ASSERT(results[i].answer = body)   (* and in its place *)
+  END;
+  Shut(p);
+  ASSERT((Pool.OpenWith(p, 1, o) = Pool.Ok) & (Pool.OpenWith(q, 1, o) = Pool.Ok));
+  FOR i := 0 TO 3 DO
+    (* Both are on their way at once, and neither pool may send a block of the other. *)
+    body := Jobs.Stamped(1, 65530); id := Give(p, Jobs.Make("=", body)); id := Give(q, Jobs.Make("=", Jobs.Stamped(2, 65530)));
+    ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.answer = body);
+    ASSERT(Pool.Next(q, r) = Pool.Ok); ASSERT(r.answer = Jobs.Stamped(2, 65530))
+  END;
+  ASSERT(Pool.Close(p) = Pool.Ok); Shut(q)
+END Crossing;
+
+PROCEDURE Two;
+VAR a, b: Pool.Pool; o: Pool.Options; r: Pool.Result; id: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := "left hand";
+  ASSERT(Pool.OpenWith(a, 1, o) = Pool.Ok); o.argument := "";
+  ASSERT(Pool.OpenWith(b, 1, o) = Pool.Ok);
+  id := Give(a, Jobs.Ask("g", "")); id := Give(b, Jobs.Ask("g", "")); id := Give(b, Jobs.Ask("i", ""));
+  ASSERT(Pool.Next(a, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("left hand"));
+  ASSERT(Pool.Close(a) = Pool.Ok);
+  ASSERT(Pool.Next(b, r) = Pool.Ok); ASSERT((r.status = Pool.Ok) & (LEN(r.answer) = 0));
+  ASSERT(Pool.Next(b, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("yes"));
+  Shut(b)
+END Two;
+
+(* Started by a bare name, through PATH. *)
+PROCEDURE ByName*;
+VAR p: Pool.Pool; r: Pool.Result; id: INTEGER;
+BEGIN
+  ASSERT(Kit.Program() = "suite-by-name");
+  ASSERT(Pool.Open(p, 1) = Pool.Ok); id := Give(p, Jobs.Ask("=", "found"));
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("found"));
+  Shut(p)
+END ByName;
+
+PROCEDURE Names;
+VAR link: STRING;
+BEGIN
+  link := "ln -s \"$1\" suite-by-name; mkdir empty early; : >early/suite-by-name; ";
+  (* The working folder has no such program, an empty part of PATH means that folder, and `early` has one that cannot run. *)
+  ASSERT(Kit.Shell(link + "export PATH=\"/nowhere::$PWD/early:$PWD:/usr/bin:/bin\"; cd empty; suite-by-name by-name", Kit.Program()) = 0);
+  ASSERT(Kit.Shell("export PATH=\":/usr/bin:/bin\"; suite-by-name by-name", "") = 0)
+END Names;
+
+(* Everything in one call, and its workers are gone afterwards. *)
+PROCEDURE Once;
+VAR jobs: ARRAY 5 OF BYTES; results: ARRAY 5 OF Pool.Result; short: ARRAY 2 OF Pool.Result; i, value: INTEGER;
+BEGIN
+  FOR i := 0 TO 4 DO jobs[i] := Jobs.Make("=", Pool.FromInt(i * 1000)) END;
+  results[0].job := 77;
+  ASSERT(Pool.RunOnce(0, jobs, 5, results) = Pool.Invalid); ASSERT(Pool.RunOnce(2, jobs, 6, results) = Pool.Invalid);
+  ASSERT(Pool.RunOnce(2, jobs, 5, short) = Pool.NoSpace); ASSERT(results[0].job = 77); ASSERT(Kit.Kids() = 0);
+  ASSERT(Pool.RunOnce(2, jobs, 0, results) = Pool.Ok); ASSERT(results[0].job = 77);
+  ASSERT(Pool.RunOnce(2, jobs, 5, results) = Pool.Ok); ASSERT(Kit.Kids() = 0);
+  FOR i := 0 TO 4 DO ASSERT(Pool.ToInt(results[i].answer, value)); ASSERT(value = i * 1000) END;
+  jobs[3] := Jobs.Ask("f", "no");
+  ASSERT(Pool.RunOnce(2, jobs, 5, results) = Pool.Failed);
+  ASSERT((results[3].status = Pool.Failed) & (results[4].status = Pool.Ok)); ASSERT(Kit.Kids() = 0)
+END Once;
+
+PROCEDURE NotANumber(text: STRING);
+VAR value: INTEGER;
+BEGIN
+  value := 77; ASSERT(~Pool.ToInt(Text.Encode(text), value)); ASSERT(value = 77)
+END NotANumber;
+
+PROCEDURE Same(value: INTEGER);
+VAR back: INTEGER;
+BEGIN
+  back := 77; ASSERT(Pool.ToInt(Pool.FromInt(value), back)); ASSERT(back = value);
+  ASSERT(Pool.FromInt(value) = Text.Encode(Text.FromInt(value)))
+END Same;
+
+PROCEDURE WholeNumbers;
+VAR bad: ARRAY 2 OF BYTE; value: INTEGER;
+BEGIN
+  Same(0); Same(1); Same(-1); Same(9223372036854775807); Same(-9223372036854775807 - 1);
+  ASSERT(Pool.ToInt(Text.Encode("+0042"), value)); ASSERT(value = 42);
+  NotANumber(""); NotANumber("-"); NotANumber(" 1"); NotANumber("1 "); NotANumber("1.0"); NotANumber("1e3"); NotANumber("12a");
+  NotANumber("--1"); NotANumber("0x10"); NotANumber("1" + 0X); NotANumber("9223372036854775808"); NotANumber("-9223372036854775809");
+  bad[0] := 31H; bad[1] := 0FFH; value := 77; ASSERT(~Pool.ToInt(BYTES(bad), value)); ASSERT(value = 77)
+END WholeNumbers;
+
+(* Results by number, from the last job to the first, with more jobs than there are rows to look in. *)
+PROCEDURE Backwards;
+CONST Count = 2500;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; i, id, status: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.jobs := Count; ASSERT(Pool.OpenWith(p, 2, o) = Pool.Ok);
+  FOR i := 0 TO Count - 1 DO ASSERT(Pool.Submit(p, Jobs.Make("=", Pool.FromInt(i)), id) = Pool.Ok); ASSERT(id = i) END;
+  FOR i := Count - 1 TO 0 BY -1 DO
+    REPEAT status := Pool.TakeJob(p, i, r); IF status = Pool.Pending THEN Kit.Pause(1) END UNTIL status # Pool.Pending;
+    ASSERT(status = Pool.Ok);   (* the pool still knows this number *)
+    ASSERT((r.job = i) & (r.answer = Pool.FromInt(i)));
+    ASSERT(Pool.TakeJob(p, i, r) = Pool.Unknown)
+  END;
+  ASSERT(Pool.Next(p, r) = Pool.Empty); Shut(p)
+END Backwards;
+
+(* What a lost worker left behind, in words. *)
+PROCEDURE Reasons;
+
+  PROCEDURE Told(code: INTEGER; reason: STRING);
+  VAR r: Pool.Result;
+  BEGIN
+    r.job := 5; r.status := Pool.Lost; r.code := code;
+    ASSERT(Pool.Explain(r) = "job 5: " + Pool.Describe(Pool.Lost) + ", " + reason)
+  END Told;
+BEGIN
+  Told(0, "exit code 0"); Told(255, "exit code 255"); Told(265, "signal 9"); Told(512, "its exit code is not known")
+END Reasons;
+
+PROCEDURE All*;
+BEGIN
+  Refusals; Kit.Died("Refusals", 0);
+  Sizes; Kit.Died("Sizes", 0);
+  SameForAll; Kit.Died("SameForAll", 4);
+  Orders; Kit.Died("Orders", 0);
+  Many; Kit.Died("Many", 0);
+  Crowd; Kit.Died("Crowd", 0);
+  Queue; Kit.Died("Queue", 0);
+  Cancelling; Kit.Died("Cancelling", 1);
+  Crossing; Kit.Died("Crossing", 0);
+  Two; Kit.Died("Two", 0);
+  Names; Kit.Died("Names", 0);
+  Backwards; Kit.Died("Backwards", 0);
+  WholeNumbers; Reasons; Once; Kit.Died("Once", 0)
+END All;
+END Ordinary.

@@ -1,0 +1,114 @@
+(* Much at once: thousands of jobs of which some kill their worker, workers that leave in the middle of a large job, and memory that
+   runs out. No job may be lost without a word, and none may be done twice. *)
+MODULE Stress;
+IMPORT Pool := Workers, Kit, Jobs, Text;
+
+CONST Count = 3000;
+
+VAR seen: ARRAY Count OF BOOLEAN; kinds: ARRAY Count OF INTEGER; seed: INTEGER;
+
+(* The minimal standard generator of Park and Miller. The same numbers in every run. *)
+PROCEDURE Random(below: INTEGER): INTEGER;
+BEGIN seed := seed * 48271 MOD 2147483647
+RETURN seed MOD below
+END Random;
+
+(* How many of the jobs so far were of the kind that ends its worker. *)
+PROCEDURE Make(i: INTEGER; VAR deaths: INTEGER): BYTES;
+VAR k: INTEGER; job: BYTES;
+BEGIN
+  k := Random(100);
+  IF k < 2 THEN kinds[i] := 1; job := Jobs.Ask("!t", ""); INC(deaths)            (* a trap *)
+  ELSIF k < 3 THEN kinds[i] := 2; job := Jobs.Ask("!p", ""); INC(deaths)         (* it prints, and the pool ends it *)
+  ELSIF k < 10 THEN kinds[i] := 3; job := Jobs.Ask("!f", Text.FromInt(i))         (* it fails *)
+  ELSIF k < 13 THEN kinds[i] := 4; job := Jobs.Make("!d", Jobs.Stamped(i MOD 256, 60000 + i))
+  ELSE kinds[i] := 0; job := Jobs.Ask("!=", Text.FromInt(i))
+  END
+RETURN job
+END Make;
+
+PROCEDURE Check(VAR r: Pool.Result);
+VAR body: BYTES;
+BEGIN
+  ASSERT(~seen[r.job]); seen[r.job] := TRUE;
+  CASE kinds[r.job] OF
+    0: ASSERT((r.status = Pool.Ok) & (r.answer = Text.Encode(Text.FromInt(r.job))))
+  | 1: ASSERT((r.status = Pool.Lost) & (r.code = 2))
+  | 2: ASSERT(r.status = Pool.Printed)
+  | 3: ASSERT((r.status = Pool.Failed) & (r.code = 7) & (r.answer = Text.Encode(Text.FromInt(r.job))))
+  | 4: body := Jobs.Stamped(r.job MOD 256, 60000 + r.job); ASSERT((r.status = Pool.Ok) & (r.answer = body + body))
+  END
+END Check;
+
+(* Results are taken in all three ways. Every job says that it began, so a job done twice or never shows in the count. *)
+PROCEDURE Soak(): INTEGER;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; i, id, k, status, deaths, taken: INTEGER;
+BEGIN
+  seed := 20261227; Pool.Defaults(o); o.jobs := 40;
+  ASSERT(Pool.OpenWith(p, 8, o) = Pool.Ok);
+  FOR i := 0 TO Count - 1 DO
+    IF i >= o.jobs THEN
+      k := Random(3);
+      IF k = 0 THEN status := Pool.Next(p, r)
+      ELSIF k = 1 THEN status := Pool.NextFinished(p, r)
+      ELSE
+        id := i - 1 - Random(o.jobs);
+        status := Pool.TakeJob(p, id, r);
+        IF seen[id] THEN ASSERT(status = Pool.Unknown) ELSIF status = Pool.Ok THEN ASSERT(r.job = id) ELSE ASSERT(status = Pool.Pending) END;
+        IF status # Pool.Ok THEN status := Pool.NextFinished(p, r) END
+      END;
+      ASSERT(status = Pool.Ok); Check(r); INC(taken)
+    END;
+    ASSERT(Pool.Submit(p, Make(i, deaths), id) = Pool.Ok); ASSERT(id = i)
+  END;
+  WHILE Pool.NextFinished(p, r) = Pool.Ok DO Check(r); INC(taken) END;
+  ASSERT(taken = Count);
+  ASSERT(Kit.Notes("ran") = Count);   (* each job once *)
+  ASSERT(Pool.Close(p) = Pool.Ok); ASSERT(Kit.Kids() = 0)
+RETURN deaths
+END Soak;
+
+(* The worker leaves in the middle of a large job. That job is lost, and does not go to another worker. *)
+PROCEDURE Quits;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; i, id: INTEGER;
+BEGIN
+  Pool.Defaults(o); o.argument := "hostile quits";
+  ASSERT(Pool.OpenWith(p, 2, o) = Pool.Ok);
+  FOR i := 0 TO 5 DO ASSERT(Pool.Submit(p, Jobs.Stamped(i, 3000000), id) = Pool.Ok) END;
+  FOR i := 0 TO 5 DO
+    ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.job = i) & (r.status = Pool.Lost) & (r.code = 9))
+  END;
+  ASSERT(Kit.Notes("quits") = 6);   (* six workers saw six jobs *)
+  ASSERT(Pool.Close(p) = Pool.Ok); ASSERT(Kit.Kids() = 0)
+END Quits;
+
+(* Workers that may take 300 MB and no more. Only Linux can limit it, so elsewhere this does nothing. *)
+PROCEDURE Memory(): INTEGER;
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; id, died: INTEGER;
+BEGIN
+  IF Kit.Shell("[ $(uname) = Linux ] && printf '#!/bin/sh\\nulimit -v 300000\\nexec \"%s\" \"$1\"\\n' \"$1\" >narrow && /bin/chmod +x narrow",
+               Kit.Program()) = 0 THEN
+    Pool.Defaults(o); o.program := "./narrow"; o.answerBytes := 100000000;
+    ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+    (* 72 MB. The worker makes it, but has no room for a store of it. *)
+    ASSERT(Pool.Submit(p, Jobs.Ask("D", "10"), id) = Pool.Ok);
+    ASSERT(Pool.Next(p, r) = Pool.Ok);
+    IF r.status # Pool.Ok THEN Kit.Say(Pool.Explain(r)) END;
+    ASSERT(r.status = Pool.Ok);   (* without a store *)
+    ASSERT(r.answer = Jobs.Doubled(10)); r.answer := Text.Encode("");
+    (* 1.1 GB. The worker cannot make it, and ends. *)
+    ASSERT(Pool.Submit(p, Jobs.Ask("D", "14"), id) = Pool.Ok); ASSERT(Pool.Submit(p, Jobs.Ask("=", "after"), id) = Pool.Ok);
+    ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.status = Pool.Lost);
+    ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT((r.status = Pool.Ok) & (r.answer = Text.Encode("after")));
+    ASSERT(Pool.Close(p) = Pool.Ok); died := 1
+  END
+RETURN died
+END Memory;
+
+PROCEDURE All*;
+BEGIN
+  Kit.Died("Soak", Soak());
+  Quits; Kit.Died("Quits", 0);
+  Kit.Died("Memory", Memory())
+END All;
+END Stress.

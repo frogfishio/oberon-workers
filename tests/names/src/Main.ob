@@ -1,0 +1,89 @@
+(* Programs started under a false name. The pool must not start any other kind
+   of program. This is a test program of its own, because some ways to run a
+   test start it through a script, and then no false name would arrive. *)
+MODULE Main;
+IMPORT Pool := Workers, Process, Children := Process.Children, Text;
+
+PROCEDURE Echo(job: BYTES; VAR answer: BYTES): INTEGER;
+BEGIN answer := job
+RETURN Pool.Ok
+END Echo;
+
+(* Run a line of shell. $1 is the path of this program. *)
+PROCEDURE Shell(line: STRING);
+VAR child: Children.Child; args: ARRAY 4 OF STRING; outcome: Children.Outcome;
+BEGIN
+  args[0] := "-c"; args[1] := line; args[2] := "sh";
+  ASSERT(Process.ProgramName(args[3]) = Process.Ok);
+  ASSERT(Children.Start(child, "/bin/sh", args, 4) = Children.Ok);
+  ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok);
+  ASSERT((Children.Kind(outcome) = Children.Exited) & (Children.Code(outcome) = 0))
+END Shell;
+
+(* Started under a false name. The real path still works when it is given. *)
+PROCEDURE FalseName(real: STRING);
+VAR p: Pool.Pool; o: Pool.Options; r: Pool.Result; id: INTEGER;
+BEGIN
+  ASSERT(Pool.Open(p, 1) = Pool.CannotStart);
+  Pool.Defaults(o); o.program := real;
+  ASSERT(Pool.OpenWith(p, 1, o) = Pool.Ok);
+  ASSERT(Pool.Submit(p, Text.Encode("real"), id) = Pool.Ok);
+  ASSERT(Pool.Next(p, r) = Pool.Ok); ASSERT(r.answer = Text.Encode("real"));
+  ASSERT(Pool.Close(p) = Pool.Ok)
+END FalseName;
+
+(* Is the file of this name taken for a program with a pool? *)
+PROCEDURE Taken(expected: STRING);
+VAR p: Pool.Pool; status: INTEGER;
+BEGIN
+  status := Pool.Open(p, 1);
+  IF expected = "yes" THEN ASSERT(status = Pool.Ok); ASSERT(Pool.Close(p) = Pool.Ok)
+  ELSE ASSERT(status = Pool.CannotStart)
+  END
+END Taken;
+
+(* The foreign program would leave a file. *)
+PROCEDURE Names;
+
+  PROCEDURE Try(name: STRING);
+  BEGIN
+    Shell("export PATH=\"$PWD/other:/usr/bin:/bin\"; exec bash -c 'exec -a \"$1\" \"$0\" false-name \"$0\"' \"$1\" \"" + name + "\"");
+    Shell("test ! -e foreign")
+  END Try;
+BEGIN
+  Shell("rm -f foreign; mkdir -p other; printf '#!/bin/sh\\nprintf x >>\"%s/foreign\"\\n' \"$PWD\" >other/other; chmod +x other/other; other/other; rm foreign");
+  Try("other"); Try("$PWD/other/other"); Try("cat"); Try("/bin/cat");
+  Try("no-such-program"); Try("/no/such/program"); Try("$PWD/other"); Try(""); Try("/dev/null")
+END Names;
+
+(* The mark is found wherever the pieces of a file are cut, and one wrong
+   letter is noticed. The files are scripts of so many dashes and the mark. *)
+PROCEDURE Pieces;
+BEGIN
+  Shell("try() { { printf '#!/bin/sh\\nexit 0\\n#'; [ $2 = 0 ] || head -c $2 /dev/zero | tr '\\0' -; printf %s \"$3\"; } >piece; chmod +x piece; bash -c 'exec -a ./piece \"$0\" taken $1' \"$1\" $4 || exit 1; }; for n in $(seq 8150 8180) 65515 65530 200000; do try \"$1\" $n --oberon-pool-worker= yes; done; try \"$1\" 0 --oberon-pool-worker= yes; try \"$1\" 8160 --oberon-pool-worker no; try \"$1\" 8160 -oberon-pool_worker= no; try \"$1\" 50 -+oberon-pool-worker= no")
+END Pieces;
+
+(* No copy of this program is left: no worker, and none that was started for a test. Such a copy names the path of this program, and it
+   was started with one of three words, which do not count when they are a part of that path. Other processes may name the path too, such as
+   the one that runs this test, and do not count.
+   What is left is printed: its number, its parent, its state and how it was started. There is no wait here, because Close returns only when
+   every worker was collected. *)
+PROCEDURE NoneLeft;
+BEGIN
+  Shell("/bin/ps -axww -o pid=,ppid=,stat=,args= >all; P=\"$1\" awk '{ p = ENVIRON[\"P\"]; t = $0; n = 0; while (i = index(t, p)) { t = substr(t, 1, i - 1) substr(t, i + length(p)); n++ } } n && t ~ /false-name|taken|--oberon-pool-worker=/ && t !~ /sh -c/' all >left; cat left; test ! -s left")
+END NoneLeft;
+
+PROCEDURE main(): INTEGER;
+VAR what, more: STRING;
+BEGIN
+  IF ~Pool.Serve(Echo) THEN
+    IF Process.ArgumentCount() = 0 THEN
+      Names; Pieces; NoneLeft
+    ELSE
+      ASSERT(Process.Argument(0, what) = Process.Ok); ASSERT(Process.Argument(1, more) = Process.Ok);
+      IF what = "false-name" THEN FalseName(more) ELSE Taken(more) END
+    END
+  END
+RETURN 0
+END main;
+END Main.

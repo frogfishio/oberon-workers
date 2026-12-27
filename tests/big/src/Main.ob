@@ -1,0 +1,39 @@
+(* The default limit of 64 MiB: a job and an answer of exactly that size, and
+   one byte more. *)
+MODULE Main;
+IMPORT Pool := Workers;
+
+CONST Limit = 67108864;
+
+PROCEDURE Echo(job: BYTES; VAR answer: BYTES): INTEGER;
+BEGIN answer := job
+RETURN Pool.Ok
+END Echo;
+
+(* 64 KiB, doubled ten times. *)
+PROCEDURE Large(): BYTES;
+VAR block: ARRAY 65536 OF BYTE; data: BYTES; i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(block) - 1 DO block[i] := i * 11 MOD 256 END;
+  data := BYTES(block);
+  FOR i := 1 TO 10 DO data := data + data END
+RETURN data
+END Large;
+
+PROCEDURE main(): INTEGER;
+VAR pool: Pool.Pool; job: BYTES; result: Pool.Result; one: ARRAY 1 OF BYTE; id: INTEGER;
+BEGIN
+  IF ~Pool.Serve(Echo) THEN
+    job := Large(); ASSERT(LEN(job) = Limit);
+    ASSERT(Pool.Open(pool, 1) = Pool.Ok);
+    ASSERT(Pool.Submit(pool, job, id) = Pool.Ok);
+    ASSERT(Pool.Next(pool, result) = Pool.Ok);
+    ASSERT((result.status = Pool.Ok) & (result.answer = job));
+    result.answer := BYTES(one);
+    ASSERT(Pool.Submit(pool, job + BYTES(one), id) = Pool.TooLarge);
+    ASSERT(Pool.Next(pool, result) = Pool.Empty);
+    ASSERT(Pool.Close(pool) = Pool.Ok)
+  END
+RETURN 0
+END main;
+END Main.

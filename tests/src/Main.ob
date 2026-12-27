@@ -1,0 +1,73 @@
+(* One program for all tests. Without an argument it runs every suite, with
+   the name of one only that. It is also every worker of its pools. *)
+MODULE Main;
+IMPORT Pool := Workers, Kit, Jobs, Ordinary, Endings, Hostile, Stress, Process, Text;
+
+PROCEDURE Starts(text, with: STRING; VAR rest: STRING): BOOLEAN;
+VAR i: INTEGER; yes: BOOLEAN;
+BEGIN
+  WHILE (i < LEN(text)) & (i < LEN(with)) & (text[i] = with[i]) DO INC(i) END;
+  yes := i = LEN(with); rest := "";
+  IF yes THEN WHILE i < LEN(text) DO rest := rest + STR(text[i]); INC(i) END END
+RETURN yes
+END Starts;
+
+(* A worker. The argument of its pool may ask for bad behaviour. *)
+PROCEDURE Worker(role: STRING): INTEGER;
+VAR code: INTEGER; pool: Pool.Pool; name: STRING;
+BEGIN
+  IF role = "crash" THEN Kit.Note("crash"); code := 3
+  ELSIF role = "forgot" THEN Kit.Note("forgot"); ASSERT(Pool.Open(pool, 1) = Pool.InWorker)
+  ELSIF (role = "deaf") & Kit.Claim("deaf") THEN code := Hostile.Misbehave("deaf")
+  ELSIF role = "sleep" THEN Kit.Note("sleep"); Kit.Pause(60000)
+  ELSIF Starts(role, "hostile ", name) THEN code := Hostile.Misbehave(name)
+  ELSE
+    ASSERT(Pool.Serve(Jobs.Work));
+    IF role = "note-end" THEN Kit.Note("ended") END
+  END
+RETURN code
+END Worker;
+
+PROCEDURE Suites(name: STRING);
+VAR before: INTEGER;
+
+  PROCEDURE Passed(suite: STRING);
+  BEGIN
+    ASSERT(Kit.Kids() = 0);
+    ASSERT(Kit.Descriptors() = before);
+    Kit.Say(suite + " passed")
+  END Passed;
+BEGIN
+  before := Kit.Descriptors();
+  IF (name = "") OR (name = "ordinary") THEN Ordinary.All; Passed("ordinary") END;
+  IF (name = "") OR (name = "endings") THEN Endings.All; Passed("endings") END;
+  IF (name = "") OR (name = "hostile") THEN Hostile.All; Passed("hostile") END;
+  IF (name = "") OR (name = "stress") THEN Stress.All; Passed("stress") END;
+  (* What may end without a heap report, and no more. *)
+  ASSERT(Kit.Mistakes() = 0);
+  IF name = "" THEN
+    IF (Kit.AllDied() # 193) & (Kit.AllDied() # 194) THEN Kit.Say(Text.FromInt(Kit.AllDied()) + " died in all") END;
+    ASSERT((Kit.AllDied() = 193) OR (Kit.AllDied() = 194))   (* one more where memory can be limited *)
+  END
+END Suites;
+
+PROCEDURE main(): INTEGER;
+VAR name, more: STRING; code: INTEGER;
+BEGIN
+  IF ~Pool.IsWorker() THEN
+    IF Process.ArgumentCount() > 0 THEN ASSERT(Process.Argument(0, name) = Process.Ok) END;
+    IF (name # "by-name") & (name # "doomed") & (name # "trapped") THEN Kit.Fresh END
+  END;
+  Kit.Begin;
+  IF Pool.IsWorker() THEN code := Worker(Pool.Argument())
+  ELSE
+    ASSERT(~Pool.Serve(Jobs.Work));
+    IF name = "by-name" THEN Ordinary.ByName
+    ELSIF (name = "doomed") OR (name = "trapped") THEN ASSERT(Process.Argument(1, more) = Process.Ok); Endings.Doomed(more, name = "trapped")
+    ELSE Suites(name)
+    END
+  END;
+  Kit.End
+RETURN code
+END main;
+END Main.

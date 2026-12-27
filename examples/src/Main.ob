@@ -1,0 +1,35 @@
+(* Count the primes below two million on several processors. The program starts copies of itself and hands them the work in parts. *)
+MODULE Main;
+IMPORT Workers, Text, Console := IO.Console;
+
+CONST Processes = 4; Parts = 100; Size = 20000;
+
+(* One job, done in a worker: count the primes in one part. *)
+PROCEDURE CountPrimes(job: BYTES; VAR answer: BYTES): INTEGER;
+VAR first, n, d, count: INTEGER;
+BEGIN
+  ASSERT(Workers.ToInt(job, first));
+  FOR n := first TO first + Size - 1 DO
+    d := 2;
+    WHILE (d * d <= n) & (n MOD d # 0) DO INC(d) END;
+    IF (n >= 2) & (d * d > n) THEN INC(count) END
+  END;
+  answer := Workers.FromInt(count)
+RETURN Workers.Ok
+END CountPrimes;
+
+PROCEDURE CountAll;
+VAR jobs: ARRAY Parts OF BYTES; results: ARRAY Parts OF Workers.Result; i, count, sum: INTEGER;
+BEGIN
+  FOR i := 0 TO Parts - 1 DO jobs[i] := Workers.FromInt(i * Size) END;
+  ASSERT(Workers.RunOnce(Processes, jobs, Parts, results) = Workers.Ok);
+  FOR i := 0 TO Parts - 1 DO ASSERT(Workers.ToInt(results[i].answer, count)); INC(sum, count) END;
+  ASSERT(Console.PrintLine(Text.FromInt(sum) + " primes below " + Text.FromInt(Parts * Size)) = 0)
+END CountAll;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  IF ~Workers.Serve(CountPrimes) THEN CountAll END
+RETURN 0
+END main;
+END Main.
