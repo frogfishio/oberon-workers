@@ -1,13 +1,18 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Workers;
-IMPORT H := Host.Workers, E := Host.Events;
+IMPORT H := Host.Workers, E := Host.Events, TCP := Net.TCP, IP := Net.IP, IO, C := Host.Console;
 
 CONST
   Ok* = 0; Pending* = 1; Invalid* = 2; Busy* = 3; Failed* = 4;
   Cancelled* = 5; TooLarge* = 6; NoSpace* = 7;
+  (* Legacy fixed-frame profile. LIMITS.md#frame *)
   Limit* = 16384;
   HostOk = 0; Again = 3; End = 1;
 
-TYPE Job* = RECORD
+TYPE
+(** A single owned process job with fixed request and response buffers. *)
+Job* = RECORD
   child, reader, writer: H.Handle; events: E.Handle;
   sending, receiving, running, started: BOOLEAN;
   result, exit, sent, count, used: INTEGER;
@@ -43,10 +48,12 @@ BEGIN
   IF job.running THEN ignored := H.Kill(job.child) END
 END Stop;
 
+(** Report whether the job still owns a child or pipe. *)
 PROCEDURE Active*(VAR job: Job): BOOLEAN;
 RETURN job.running OR job.receiving OR job.sending
 END Active;
 
+(** Return the current or terminal job status. *)
 PROCEDURE Status*(VAR job: Job): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -56,6 +63,7 @@ BEGIN
 RETURN status
 END Status;
 
+(** Start a trusted executable with a snapshot of the request. *)
 PROCEDURE Start*(VAR job: Job; program, argument: STRING;
                  input: ARRAY OF BYTE; count: INTEGER): INTEGER;
 VAR status, i, rc: INTEGER;
@@ -83,6 +91,7 @@ BEGIN
 RETURN status
 END Start;
 
+(** Request cancellation; continue polling until completion. *)
 PROCEDURE Cancel*(VAR job: Job): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -123,9 +132,11 @@ BEGIN
   IF job.result # Ok THEN Stop(job) END
 END Step;
 
+(** Wait at most timeoutMillis and advance the job. *)
 PROCEDURE Poll*(VAR job: Job; timeoutMillis: INTEGER): INTEGER;
 VAR cookie, flags, rc, status: INTEGER;
 BEGIN
+  (* Host timeout range. LIMITS.md#timeout *)
   IF (timeoutMillis < 0) OR (timeoutMillis > 2147483647) THEN status := Invalid
   ELSE
     IF Active(job) THEN
@@ -141,6 +152,7 @@ BEGIN
 RETURN status
 END Poll;
 
+(** Return the collected exit status or -1 while unavailable. *)
 PROCEDURE ExitCode*(VAR job: Job): INTEGER;
 VAR code: INTEGER;
 BEGIN
@@ -148,6 +160,7 @@ BEGIN
 RETURN code
 END ExitCode;
 
+(** Return the successful reply length or -1. *)
 PROCEDURE Count*(VAR job: Job): INTEGER;
 VAR n: INTEGER;
 BEGIN
@@ -155,6 +168,7 @@ BEGIN
 RETURN n
 END Count;
 
+(** Copy the successful reply without consuming it. *)
 PROCEDURE Result*(VAR job: Job; VAR dst: ARRAY OF BYTE; VAR written: INTEGER): INTEGER;
 VAR status, i: INTEGER;
 BEGIN
@@ -168,4 +182,49 @@ BEGIN
   END
 RETURN status
 END Result;
+(* Child side. Reserve stdout for a two-byte network-order readiness
+   prefix before any job result. Roll back only a listener we acquired. *)
+(** Bind a shared listener and write its port to stdout. *)
+PROCEDURE ListenShared*(VAR listener: TCP.Listener; local: IP.Endpoint; backlog: INTEGER): INTEGER;
+(* TCP port field. LIMITS.md#port *)
+VAR data: ARRAY 2 OF BYTE; port, sent, n, code, ignored: INTEGER;
+BEGIN
+  code := TCP.ListenShared(listener, local, backlog);
+  IF code = IO.Ok THEN
+    code := TCP.Port(listener, port);
+    IF code = IO.Ok THEN
+      data[0] := port DIV 256; data[1] := port MOD 256;
+      (* TCP port field. LIMITS.md#port *)
+      WHILE (sent < 2) & (code = IO.Ok) DO
+        (* TCP port field. LIMITS.md#port *)
+        IF (C.WriteSome(1, data, sent, 2-sent, n) # HostOk) OR (n <= 0) OR (n > 2-sent) THEN
+          code := IO.Failed
+        ELSE INC(sent, n) END
+      END
+    END;
+    IF code # IO.Ok THEN ignored := TCP.CloseListener(listener) END
+  END
+RETURN code
+END ListenShared;
+
+(* Parent side. Inspect a listener job after Poll without waiting for EOF.
+   No prefix is published after cancellation, failure or process exit. *)
+(** Read a pending shared listener readiness prefix. *)
+PROCEDURE ListenerPort*(VAR job: Job; VAR port: INTEGER): INTEGER;
+VAR code, candidate: INTEGER;
+BEGIN
+  code := Status(job);
+  IF code = Pending THEN
+    IF job.result # Ok THEN code := job.result
+    ELSIF ~job.running THEN code := Failed
+    (* TCP port field. LIMITS.md#port *)
+    ELSIF job.used >= 2 THEN
+      candidate := job.response[0]*256 + job.response[1];
+      IF candidate = 0 THEN code := Failed ELSE port := candidate; code := Ok END
+    ELSIF ~job.receiving THEN code := Failed
+    END
+  ELSIF code = Ok THEN code := Failed
+  END
+RETURN code
+END ListenerPort;
 END Workers.

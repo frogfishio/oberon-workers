@@ -1,0 +1,26 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT W := Workers, IO, C := IO.Console;
+VAR job: W.Job; response: ARRAY 3 OF BYTE; status, turns, written: INTEGER;
+PROCEDURE Equal(a, b: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := LEN(a) = LEN(b);
+  i := 0;
+  WHILE same & (i < LEN(a)) DO
+    same := a[i] = b[i]; INC(i)
+  END
+RETURN same END Equal;
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(W.Start(job, "/bin/cat", "-", "cat"::bytes, LEN("cat"::bytes)) = W.Ok);
+  REPEAT
+    status := W.Poll(job, 10); INC(turns)
+  UNTIL (status # W.Pending) OR (turns = 1000);
+  ASSERT(status = W.Ok);
+  ASSERT(W.Result(job, response, written) = W.Ok);
+  ASSERT((written = LEN("cat"::bytes)) & Equal(response, "cat"::bytes));
+  ASSERT(C.PrintLine("cat") = IO.Ok)
+RETURN 0 END main;
+END Main.

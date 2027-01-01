@@ -1,0 +1,289 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    {
+      "id": "ADMISSION",
+      "statement": "Jobs reject invalid input and bound admission.",
+      "clients": [
+        "self",
+        "heap-free-refusal"
+      ],
+      "faults": [
+        "admission"
+      ]
+    },
+    {
+      "id": "RESULT",
+      "statement": "Successful results are copied with atomic short-buffer refusal.",
+      "clients": [
+        "self",
+        "demo"
+      ],
+      "faults": [
+        "result"
+      ]
+    },
+    {
+      "id": "FAILURE",
+      "statement": "Nonzero exits report failure.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "failure"
+      ]
+    },
+    {
+      "id": "CANCEL",
+      "statement": "Cancellation stops and reaps an active job.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "cancel"
+      ]
+    },
+    {
+      "id": "LISTENER",
+      "statement": "Shared listeners report a valid startup port.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "listener"
+      ]
+    },
+    {
+      "id": "SESSION",
+      "statement": "A foreign supervisor cannot cancel a job.",
+      "clients": [
+        "pool"
+      ],
+      "faults": [
+        "session"
+      ]
+    },
+    {
+      "id": "GENERATION",
+      "statement": "A slot reused in the same session rejects an older job.",
+      "clients": [
+        "pool"
+      ],
+      "faults": [
+        "generation"
+      ]
+    },
+    {
+      "id": "REVISION",
+      "statement": "A previous input interest cannot release the suffix.",
+      "clients": [
+        "pool"
+      ],
+      "faults": [
+        "revision"
+      ]
+    },
+    {
+      "id": "CREDIT",
+      "statement": "Admission reserves the complete byte budget.",
+      "clients": [
+        "pool"
+      ],
+      "faults": [
+        "credit"
+      ]
+    },
+    {
+      "id": "ESCALATE",
+      "statement": "Grace expiry requests a hard stop and requires final collection.",
+      "clients": [
+        "pool"
+      ],
+      "faults": [
+        "escalate"
+      ]
+    },
+    {
+      "id": "PROVISIONAL",
+      "statement": "Nonzero exit rejects provisional bytes.",
+      "clients": [
+        "pool"
+      ],
+      "faults": [
+        "provisional"
+      ]
+    },
+    {
+      "id": "FALLBACK",
+      "statement": "A failed exit watch requires direct reaping without another registration.",
+      "clients": [
+        "pool"
+      ],
+      "faults": [
+        "fallback"
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "demo",
+      "package": "examples",
+      "main": "examples/src/Main.ob",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "heap-free-refusal",
+      "package": "tests",
+      "profiles": [
+        "heap-free"
+      ],
+      "refused": "requires dynamic storage under --heap=none"
+    },
+    {
+      "id": "pool",
+      "package": "tests/pool",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "admission",
+      "file": "src/Workers.ob",
+      "client": "self",
+      "old": "(count < 0) OR (count > LEN(input))",
+      "new": "(count <= 0) OR (count > LEN(input))",
+      "caught": {
+        "at": "W.Start(left, \"./absent-worker\", \"\", raw, 0) = W.Failed"
+      }
+    },
+    {
+      "id": "result",
+      "file": "src/Workers.ob",
+      "client": "self",
+      "old": "IF job.used > LEN(dst) THEN status := NoSpace",
+      "new": "IF job.used > LEN(dst) THEN status := Failed",
+      "caught": {
+        "at": "W.Result(left, small, n) = W.NoSpace"
+      }
+    },
+    {
+      "id": "failure",
+      "file": "src/Workers.ob",
+      "client": "self",
+      "old": "(job.exit # 0) OR job.sending",
+      "new": "job.sending",
+      "caught": {
+        "at": "(status = expected) & ~W.Active(job)"
+      }
+    },
+    {
+      "id": "cancel",
+      "file": "src/Workers.ob",
+      "client": "self",
+      "old": "Fail(job, Cancelled); Stop(job)",
+      "new": "Fail(job, Failed); Stop(job)",
+      "caught": {
+        "at": "(status = expected) & ~W.Active(job)"
+      }
+    },
+    {
+      "id": "listener",
+      "file": "src/Workers.ob",
+      "client": "self",
+      "old": "candidate := job.response[0]*256 + job.response[1]",
+      "new": "candidate := 0",
+      "caught": {
+        "at": "(status = W.Ok) & (port > 0)"
+      }
+    },
+    {
+      "id": "session",
+      "file": "src/Workers/Pool.ob",
+      "client": "pool",
+      "old": "(j.session = p.session)",
+      "new": "TRUE",
+      "caught": {
+        "at": "(* session *)"
+      }
+    },
+    {
+      "id": "generation",
+      "file": "src/Workers/Pool.ob",
+      "client": "pool",
+      "old": "(x.job.generation # j.generation)",
+      "new": "FALSE",
+      "caught": {
+        "at": "(* generation *)"
+      }
+    },
+    {
+      "id": "revision",
+      "file": "src/Workers/Pool.ob",
+      "client": "pool",
+      "old": "(change.revision = revision)",
+      "new": "TRUE",
+      "caught": {
+        "at": "(* revision *)"
+      }
+    },
+    {
+      "id": "credit",
+      "file": "src/Workers/Pool.ob",
+      "client": "pool",
+      "old": "count+limit > p.config.bytes-p.bytes",
+      "new": "count+limit > p.config.bytes",
+      "caught": {
+        "at": "(* byte credit *)"
+      }
+    },
+    {
+      "id": "escalate",
+      "file": "src/Workers/Pool.ob",
+      "client": "pool",
+      "old": "x.report.escalated := TRUE",
+      "new": "x.report.escalated := FALSE",
+      "caught": {
+        "at": "(* escalation *)"
+      }
+    },
+    {
+      "id": "provisional",
+      "file": "src/Workers/Pool.ob",
+      "client": "pool",
+      "old": "(x.report.status = 0)",
+      "new": "TRUE",
+      "caught": {
+        "at": "(* provisional *)"
+      }
+    },
+    {
+      "id": "fallback",
+      "client": "pool",
+      "file": "src/Workers/Pool.ob",
+      "old": "(x.report.registrationError = 0)",
+      "new": "TRUE",
+      "caught": {
+        "at": "(* unregistered *)"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  }
+}

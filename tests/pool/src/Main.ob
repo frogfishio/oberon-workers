@@ -1,0 +1,144 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT W := Workers.Pool, E := Host.Events, H := Host, C := Host.Console;
+VAR a,b: W.Supervisor; set: E.Handle; input,output: ARRAY 2050 OF BYTE;
+    routes: ARRAY 64 OF W.Change; serial: INTEGER;
+
+PROCEDURE Echo(mode: STRING): INTEGER;
+VAR n,sent,used,rc: INTEGER;
+BEGIN
+  IF mode = "spin" THEN
+    WHILE C.ReadSome(input,0,1,n) = 0 DO END
+  ELSE
+    REPEAT rc := C.ReadSome(input,used,LEN(input)-used,n); INC(used,n) UNTIL rc # 0;
+    ASSERT(rc = 1);
+    WHILE sent < used DO
+      ASSERT(C.WriteSome(1,input,sent,used-sent,n) = 0); INC(sent,n)
+    END;
+    IF mode = "fail" THEN rc := 29 ELSE rc := 0 END
+  END
+RETURN rc END Echo;
+
+PROCEDURE Open(VAR p: W.Supervisor; mode: STRING; grace: INTEGER);
+VAR cfg: W.Config;
+BEGIN
+  cfg.program := H.Arg(0); cfg.argument := mode; cfg.parallelism := 2;
+  cfg.requestLimit := 2049; cfg.replyLimit := 2049; cfg.bytes := 4098; cfg.grace := grace;
+  ASSERT(W.Open(p,cfg) = W.Ok)
+END Open;
+
+PROCEDURE Arm(VAR p: W.Supervisor);
+VAR c: W.Change;
+BEGIN
+  WHILE W.Interest(p,c) = W.Ok DO
+    INC(serial); routes[serial] := c;
+    ASSERT(W.Apply(p,c,set,serial) = W.Ok); ASSERT(W.Apply(p,c,set,serial) = W.Stale)
+  END
+END Arm;
+
+PROCEDURE DriveTo(VAR p: W.Supervisor; j: W.Job; now: INTEGER; pause: BOOLEAN);
+VAR state: W.Progress; key,flags,rc,turns: INTEGER;
+BEGIN
+  REPEAT
+    Arm(p);
+    rc := E.Wait(set,10,key,flags);
+    IF rc = 0 THEN
+      rc := W.Service(p,routes[key],now,117); ASSERT((rc = W.Ok) OR (rc = W.Stale))
+    ELSE ASSERT(rc = 3) END;
+    ASSERT(W.Advance(p,now,1) = W.Ok);
+    ASSERT(W.Status(p,j,state) = W.Ok);
+    INC(turns); ASSERT(turns < 400)
+  UNTIL state.finished OR (pause & state.paused)
+END DriveTo;
+
+PROCEDURE Drive(VAR p: W.Supervisor; j: W.Job; now: INTEGER);
+BEGIN DriveTo(p,j,now,FALSE)
+END Drive;
+
+PROCEDURE Close(VAR p: W.Supervisor);
+VAR state: W.State;
+BEGIN
+  ASSERT(W.Shutdown(p,100) = W.Ok); ASSERT(W.Inspect(p,100,state) = W.Ok);
+  ASSERT((state.jobs = 0) & (state.children = 0) & (state.pipes = 0) & (state.bytes = 0));
+  ASSERT(W.Close(p) = W.Ok); ASSERT(W.Close(p) = W.Closed)
+END Close;
+
+PROCEDURE Ownership();
+VAR x,y,z,old: W.Job; state: W.State; progress: W.Progress; r: W.Receipt; i,stale: INTEGER;
+BEGIN
+  Open(a,"echo",10); Open(b,"spin",10);
+  FOR i := 0 TO 2048 DO input[i+1] := i MOD 256 END;
+  ASSERT(W.Submit(a,input,1,2049,2049,x) = W.Ok); old := x;
+  ASSERT(W.Submit(b,input,0,1,0,y) = W.Ok);
+  ASSERT(W.Cancel(b,x,0) = W.Stale); (* session *)
+  ASSERT(W.Submit(a,input,0,1,0,x) = W.Full); (* byte credit *)
+  ASSERT(W.Submit(a,input,0,2050,0,x) = W.TooLarge);
+  ASSERT(W.Status(a,x,progress) = W.Ok);
+  input[1] := 88; Drive(a,x,0);
+  ASSERT(W.Inspect(a,0,state) = W.Ok);
+  ASSERT((state.reaped = 1) & (state.retained = 1) & (state.bytes = 4098));
+  ASSERT(W.Status(a,x,progress) = W.Ok); ASSERT((progress.outcome = W.Ok) & (progress.status = 0));
+  ASSERT(W.Submit(a,input,0,1,0,z) = W.Full);
+  r.sent := 72; output[1] := 91;
+  ASSERT(W.Take(a,x,output,1,2048,r) = W.NoSpace);
+  ASSERT((r.sent = 72) & (output[1] = 91));
+  ASSERT(W.Take(a,x,output,1,2049,r) = W.Ok);
+  ASSERT((r.outcome = W.Ok) & r.eof & (r.received = 2049));
+  FOR i := 0 TO 2048 DO ASSERT(output[i+1] = i MOD 256) END;
+  ASSERT(W.Submit(a,input,0,2,2,x) = W.Ok);
+  ASSERT(W.SubmitPaused(a,input,0,3,3,1,z) = W.Ok);
+  ASSERT(W.Submit(a,input,0,0,0,z) = W.Full); (* count credit *)
+  ASSERT(W.Cancel(a,old,0) = W.Stale); (* generation *)
+  ASSERT(W.Service(a,routes[1],0,1) = W.Stale);
+  (* Keep both jobs admitted while serializing their final stderr heap reports. *)
+  Drive(a,x,0); DriveTo(a,z,0,TRUE); ASSERT(W.Resume(a,z) = W.Ok); Drive(a,z,0);
+  ASSERT(W.Discard(a,z) = W.Ok); ASSERT(W.Discard(a,x) = W.Ok);
+  Close(a); Open(a,"echo",0);
+  ASSERT(W.SubmitPaused(a,input,0,2,2,1,x) = W.Ok);
+  ASSERT(W.Cancel(a,old,0) = W.Stale);
+  Arm(a);
+  REPEAT
+    ASSERT(W.Service(a,routes[serial],0,1) = W.Ok);
+    ASSERT(W.Status(a,x,progress) = W.Ok)
+  UNTIL progress.paused;
+  ASSERT(W.Resume(a,x) = W.Ok); Arm(a);
+  stale := W.Service(a,routes[serial-1],0,1);
+  Drive(a,x,0); ASSERT(W.Discard(a,x) = W.Ok); Close(a);
+  ASSERT(W.Cancel(b,y,1) = W.Ok); ASSERT(W.Cancel(b,y,2) = W.Ok);
+  ASSERT(W.Inspect(b,10,state) = W.Ok); ASSERT((state.deadline = 11) & (state.children = 1));
+  ASSERT(W.Shutdown(b,10) = W.Ok); ASSERT(W.Close(b) = W.Busy);
+  ASSERT(W.Take(b,y,output,0,0,r) = W.Pending); (* still owed *)
+  ASSERT(W.Advance(b,11,1) = W.Ok); Drive(b,y,11);
+  ASSERT(W.Close(b) = W.Busy); ASSERT(W.Take(b,y,output,0,0,r) = W.Ok);
+  ASSERT(r.escalated & (r.outcome = W.Cancelled) & (r.status >= 0)); (* escalation *)
+  ASSERT(W.Inspect(b,11,state) = W.Ok); ASSERT(state.reaped = 1);
+  Close(b); ASSERT(stale = W.Stale) (* revision *)
+END Ownership;
+
+PROCEDURE Failures();
+VAR x: W.Job; change: W.Change; state: W.State; bad: E.Handle; r: W.Receipt; prefix: ARRAY 1 OF BYTE;
+BEGIN
+  Open(a,"fail",0);
+  ASSERT(W.Submit(a,input,0,1,1,x) = W.Ok); Drive(a,x,0);
+  ASSERT(W.Preview(a,x,0,prefix) = W.Ok);
+  output[0] := 56; ASSERT(W.Take(a,x,output,0,1,r) = W.Ok);
+  ASSERT((r.outcome = W.Unknown) & (r.status = 29) & (output[0] = 56)); (* provisional *)
+  ASSERT(W.Submit(a,input,0,1,0,x) = W.Ok); Drive(a,x,0);
+  ASSERT(W.Take(a,x,output,0,0,r) = W.Ok); ASSERT(r.outcome = W.TooLarge);
+  ASSERT(W.Submit(a,input,0,1,1,x) = W.Ok);
+  ASSERT(W.Interest(a,change) = W.Ok); ASSERT(W.Apply(a,change,bad,7) = W.Failed);
+  ASSERT(W.Interest(a,change) = W.Empty); (* unregistered *)
+  ASSERT(W.Inspect(a,0,state) = W.Ok); ASSERT(state.immediate & (state.children = 1) & (state.pipes = 0));
+  ASSERT(W.Discard(a,x) = W.Pending);
+  Drive(a,x,0); ASSERT(W.Take(a,x,output,0,1,r) = W.Ok);
+  ASSERT((r.outcome = W.Unknown) & (r.registrationError # 0) & (r.status >= 0)); Close(a)
+END Failures;
+
+PROCEDURE main(): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF H.ArgCount() > 1 THEN rc := Echo(H.Arg(1))
+  ELSE ASSERT(E.Create(set) = 0); Ownership(); Failures(); ASSERT(E.Close(set) = 0) END
+RETURN rc END main;
+END Main.

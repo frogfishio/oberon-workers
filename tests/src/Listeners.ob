@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT W := Workers, TCP := Net.TCP, IP := Net.IP, IO, S := Net.Status,
        E := Host.Events, C := Host.Console;
@@ -44,21 +46,6 @@ BEGIN
   END
 RETURN serving
 END Serve;
-
-PROCEDURE Launch(VAR job: W.Job; program: STRING; local: IP.Endpoint; id: INTEGER): INTEGER;
-VAR port, status, turns: INTEGER;
-BEGIN
-  raw[0] := id; port := -1;
-  ASSERT(W.Start(job, program, IP.FormatEndpoint(local), raw, 1) = W.Ok);
-  ASSERT(W.ListenerPort(job, port) = W.Pending); ASSERT(port = -1);
-  REPEAT
-    ASSERT(W.Poll(job, 20) = W.Pending);
-    status := W.ListenerPort(job, port); INC(turns)
-  UNTIL (status # W.Pending) OR (turns = 200);
-  ASSERT((status = W.Ok) & (port > 0));
-  ASSERT(W.Count(job) = -1)
-RETURN port
-END Launch;
 
 PROCEDURE Request(remote: IP.Endpoint; command: INTEGER): INTEGER;
 VAR stream: TCP.Stream; code, n: INTEGER; data: ARRAY 1 OF BYTE;

@@ -1,5 +1,7 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
-IMPORT W := Workers, P := Host.Process, C := Host.Console, F := Host.Files, H := Host;
+IMPORT W := Workers, P := Host.Process, C := Host.Console, F := Host.Files, H := Host, IP := Net.IP;
 
 VAR left, right: W.Job;
     raw, answer: ARRAY W.Limit+1 OF BYTE;
@@ -25,15 +27,16 @@ BEGIN
 END Barrier;
 
 PROCEDURE Child(mode: STRING): INTEGER;
-VAR status, count, n, i, x: INTEGER;
+VAR status, count, n, i, x, until: INTEGER;
 BEGIN
   IF mode = "fail" THEN status := 29
   ELSIF mode = "stop" THEN
-    WHILE H.Monotonic() < 10000000000 DO END
+    until := H.Monotonic()+10000000000;
+    WHILE H.Monotonic() < until DO END
   ELSIF mode = "big" THEN Emit(LEN(raw))
   ELSE
-    IF mode = "left" THEN Barrier("left", "right")
-    ELSIF mode = "right" THEN Barrier("right", "left") END;
+    IF mode = "left" THEN Barrier("workers-test-barrier-left", "workers-test-barrier-right")
+    ELSIF mode = "right" THEN Barrier("workers-test-barrier-right", "workers-test-barrier-left") END;
     REPEAT
       status := C.ReadSome(raw, count, LEN(raw)-count, n);
       INC(count, n)
@@ -58,9 +61,32 @@ BEGIN
   ASSERT((status = expected) & ~W.Active(job))
 END Finish;
 
+PROCEDURE Launch(VAR job: W.Job; program: STRING; local: IP.Endpoint; id: INTEGER): INTEGER;
+VAR port, status, turns: INTEGER;
+BEGIN
+  raw[0] := id; port := -1;
+  ASSERT(W.Start(job, program, IP.FormatEndpoint(local), raw, 1) = W.Ok);
+  ASSERT(W.ListenerPort(job, port) = W.Pending); ASSERT(port = -1);
+  REPEAT
+    ASSERT(W.Poll(job, 20) = W.Pending);
+    status := W.ListenerPort(job, port); INC(turns)
+  UNTIL (status # W.Pending) OR (turns = 200);
+  IF status # W.Ok THEN
+    IF W.Active(job) THEN ASSERT(W.Cancel(job) = W.Ok); Finish(job, W.Cancelled) END
+  END;
+  ASSERT((status = W.Ok) & (port > 0));
+  ASSERT(W.Count(job) = -1)
+RETURN port
+END Launch;
+
 PROCEDURE Parent(program: STRING);
 VAR i, n, status, turns: INTEGER;
 BEGIN
+  n := 47; small[0] := 91;
+  ASSERT(W.Status(left) = W.Invalid);
+  ASSERT(W.Result(left, small, n) = W.Invalid);
+  ASSERT((n = 47) & (small[0] = 91));
+  ASSERT(W.Poll(left, -1) = W.Invalid);
   ASSERT(W.Start(left, program, "left", raw, -1) = W.Invalid);
   ASSERT(W.Start(left, program, "left", raw, LEN(raw)) = W.TooLarge);
   ASSERT(W.Start(left, "./absent-worker", "", raw, 0) = W.Failed);
@@ -69,11 +95,16 @@ BEGIN
   ASSERT(W.Start(right, program, "right", raw, W.Limit) = W.Ok);
   ASSERT(W.Start(left, program, "fail", raw, 0) = W.Busy);
   ASSERT(W.Active(left) & W.Active(right));
+  ASSERT(W.Result(left, small, n) = W.Pending);
+  ASSERT((n = 47) & (small[0] = 91));
   raw[0] := 99;
   REPEAT
     status := W.Poll(left, 2); status := W.Poll(right, 2); INC(turns)
   UNTIL (~W.Active(left) & ~W.Active(right)) OR (turns = 1000);
   ASSERT((W.Status(left) = W.Ok) & (W.Status(right) = W.Ok));
+  (* These entries were exclusively created by this invocation in test scratch. *)
+  ASSERT(F.Remove("workers-test-barrier-left") = 0);
+  ASSERT(F.Remove("workers-test-barrier-right") = 0);
   n := 47; small[0] := 91;
   ASSERT(W.Result(left, small, n) = W.NoSpace); ASSERT((n = 47) & (small[0] = 91));
   ASSERT(W.Result(left, answer, n) = W.Ok); ASSERT(n = W.Limit);
@@ -83,6 +114,9 @@ BEGIN
   ASSERT(W.Start(left, program, "big", raw, 0) = W.Ok); Finish(left, W.TooLarge);
   ASSERT(W.Start(left, program, "stop", raw, 0) = W.Ok);
   ASSERT(W.Poll(left, 0) = W.Pending); ASSERT(W.Cancel(left) = W.Ok); Finish(left, W.Cancelled);
+  n := 47; small[0] := 91;
+  ASSERT(W.Result(left, small, n) = W.Cancelled);
+  ASSERT((n = 47) & (small[0] = 91)); ASSERT(W.Cancel(left) = W.Invalid);
   FOR i := 1 TO 12 DO
     ASSERT(W.Start(left, program, "fail", raw, 0) = W.Ok); Finish(left, W.Failed);
     ASSERT(W.ExitCode(left) = 29)

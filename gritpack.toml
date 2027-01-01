@@ -3,8 +3,12 @@ name = "@oberon/workers"
 version = "0.1.0"
 dialect = "oberon/07z"
 encoding = "source/utf8"
+keywords = ["oberon", "workers", "process"]
 description = "Bounded process jobs with nonblocking pipe I/O and explicit reaping."
-files = ["src/**", "README.md"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LICENSE", "LIMITS.md"]
 
 [dependencies]
 "@oberon/stdlib" = "=1.0.0"

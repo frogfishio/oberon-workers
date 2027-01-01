@@ -1,0 +1,442 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Workers.Pool;
+IMPORT H := Host.Workers, E := Host.Events;
+CONST
+  Ok* = 0; Pending* = 1; Invalid* = 2; Busy* = 3; Failed* = 4;
+  Cancelled* = 5; TooLarge* = 6; NoSpace* = 7; Full* = 8; Stale* = 9;
+  Closed* = 10; NoMemory* = 11; Exhausted* = 12; Unknown* = 13; Empty* = 14;
+  Input* = 1; Output* = 2; Exit* = 3;
+  (* Signed integer boundary. LIMITS.md#integer *)
+  Never* = -1; Last = 9223372036854775807; Again = 3; End = 1;
+  (* Allocation granularity. LIMITS.md#pages *)
+  PageSize = 1024;
+TYPE
+  (** Explicit byte, job and cancellation budgets. Grace uses monotonic nanoseconds. *)
+  Config* = RECORD
+    program*, argument*: STRING;
+    parallelism*, requestLimit*, replyLimit*, bytes*, grace*: INTEGER
+  END;
+  (** Copyable session and non-repeating admission number. *)
+  Job* = RECORD session, generation: INTEGER END;
+  (** Registration request. Retain the original change alongside the driver's cookie. *)
+  Change* = RECORD job*: Job; endpoint*, revision*: INTEGER END;
+  (** Final pipe counts, child status and independent host diagnostics. *)
+  Receipt* = RECORD
+    outcome*, status*, sent*, received*, registrationError*, terminateError*, killError*, cleanup*: INTEGER;
+    escalated*, eof*: BOOLEAN
+  END;
+  (** Non-consuming progress. A provisional prefix is never a successful receipt. *)
+  Progress* = RECORD sent*, received*, outcome*, status*: INTEGER; paused*, stopping*, finished*: BOOLEAN END;
+  (** Outstanding ownership, including jobs awaiting collection. *)
+  State* = RECORD
+    jobs*, bytes*, children*, pipes*, retained*, reaped*, deadline*: INTEGER;
+    immediate*: BOOLEAN
+  END;
+  Page = POINTER TO Block;
+  Block = RECORD data: ARRAY PageSize OF BYTE; next: Page END;
+  Link = POINTER TO Entry;
+  Entry = RECORD
+    next,prev: Link; job: Job; child,reader,writer: H.Handle; set: E.Handle;
+    input,output,writePage,readPage: Page;
+    count,limit,gate,due,revision: INTEGER;
+    alive,reading,writing,paused,stopping,bad,finished: BOOLEAN;
+    (* Three endpoints, indexed from one. LIMITS.md#endpoints *)
+    armed: ARRAY 4 OF BOOLEAN;
+    report: Receipt
+  END;
+  (** Single cooperative owner. Keep in place and pass by VAR. *)
+  Supervisor* = RECORD
+    config: Config; session,generation,now,jobs,bytes,reaped: INTEGER;
+    cursor: Link; closing: BOOLEAN
+  END;
+VAR issuer: INTEGER;
+
+PROCEDURE Lookup(VAR p: Supervisor; j: Job): Link;
+VAR x: Link; n: INTEGER;
+BEGIN
+  IF (p.session # 0) & (j.session = p.session) THEN
+    x := p.cursor; n := p.jobs;
+    WHILE (n > 0) & (x.job.generation # j.generation) DO x := x.next; DEC(n) END;
+    IF n = 0 THEN x := NIL END
+  END
+RETURN x END Lookup;
+
+PROCEDURE Pages(size: INTEGER; VAR first: Page): BOOLEAN;
+VAR page: Page; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  WHILE ok & (size > 0) DO
+    NEW(page); ok := page # NIL;
+    IF ok THEN page.next := first; first := page; DEC(size,PageSize) END
+  END
+RETURN ok END Pages;
+
+PROCEDURE Drop(VAR first: Page);
+VAR page: Page;
+BEGIN
+  WHILE first # NIL DO page := first; first := first.next; FREE(page) END
+END Drop;
+
+PROCEDURE Copy(first: Page; offset: INTEGER; VAR dst: ARRAY OF BYTE; start,count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  WHILE offset >= PageSize DO first := first.next; DEC(offset,PageSize) END;
+  FOR i := 0 TO count-1 DO
+    dst[start+i] := first.data[offset]; INC(offset);
+    IF offset = PageSize THEN offset := 0; first := first.next END
+  END
+END Copy;
+
+(** Start a fresh admission session. No worker or buffer is created until submission. *)
+PROCEDURE Open*(VAR p: Supervisor; config: Config): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF p.session # 0 THEN rc := Busy
+  ELSIF (config.program = "") OR (config.parallelism <= 0) OR (config.requestLimit < 0) OR
+        (config.replyLimit < 0) OR (config.bytes < 0) OR (config.grace < 0) THEN rc := Invalid
+  ELSIF issuer = Last THEN rc := Exhausted
+  ELSE
+    INC(issuer); p.session := issuer; p.config := config; p.closing := FALSE;
+    p.now := 0; p.generation := 0; p.reaped := 0
+  END
+RETURN rc END Open;
+
+PROCEDURE ClosePipe(x: Link; input: BOOLEAN);
+VAR err: INTEGER;
+BEGIN
+  IF input & x.writing THEN
+    err := H.Close(x.writer); x.writing := FALSE; x.armed[Input] := FALSE
+  ELSIF ~input & x.reading THEN
+    err := H.Close(x.reader); x.reading := FALSE; x.armed[Output] := FALSE
+  END;
+  IF err # 0 THEN x.report.cleanup := err; x.bad := TRUE END
+END ClosePipe;
+
+PROCEDURE Escalate(x: Link; now: INTEGER);
+BEGIN
+  IF x.alive & x.stopping & ~x.report.escalated & (now >= x.due) THEN
+    x.report.escalated := TRUE; x.report.killError := H.Kill(x.child)
+  END
+END Escalate;
+
+PROCEDURE Stop(VAR p: Supervisor; x: Link; cause: INTEGER);
+BEGIN
+  IF ~x.finished & ~x.stopping THEN
+    x.stopping := TRUE; x.report.outcome := cause;
+    IF p.config.grace > Last-p.now THEN x.due := Last ELSE x.due := p.now+p.config.grace END;
+    IF x.alive THEN x.report.terminateError := H.Terminate(x.child) END;
+    ClosePipe(x,TRUE); ClosePipe(x,FALSE); Escalate(x,p.now)
+  END
+END Stop;
+
+PROCEDURE Launch(VAR p: Supervisor; src: ARRAY OF BYTE; start,count,limit,gate: INTEGER; VAR job: Job): INTEGER;
+VAR x: Link; page: Page; rc,i: INTEGER;
+BEGIN
+  IF (p.session = 0) OR p.closing THEN rc := Closed
+  ELSIF (start < 0) OR (start > LEN(src)) OR (count < 0) OR (count > LEN(src)-start) OR
+        (limit < 0) OR (gate < 0) OR (gate > count) THEN rc := Invalid
+  ELSIF (count > p.config.requestLimit) OR (limit > p.config.replyLimit) OR
+        (count > p.config.bytes-limit) THEN rc := TooLarge
+  ELSIF (p.jobs = p.config.parallelism) OR (count+limit > p.config.bytes-p.bytes) THEN rc := Full
+  ELSIF p.generation = Last THEN rc := Exhausted
+  ELSE
+    NEW(x);
+    IF x = NIL THEN rc := NoMemory
+    ELSE
+      IF ~Pages(count,x.input) OR ~Pages(limit,x.output) THEN rc := NoMemory
+      ELSE
+        page := x.input;
+        FOR i := 0 TO count-1 DO
+          page.data[i MOD PageSize] := src[start+i];
+          IF i MOD PageSize = PageSize-1 THEN page := page.next END
+        END;
+        IF H.Spawn(x.child,x.reader,x.writer,p.config.program,p.config.argument) # 0 THEN rc := Failed END
+      END;
+      IF rc # Ok THEN Drop(x.input); Drop(x.output); FREE(x)
+      ELSE
+        INC(p.generation); x.job.session := p.session; x.job.generation := p.generation;
+        x.writePage := x.input; x.readPage := x.output; x.limit := limit; x.count := count;
+        x.gate := gate; x.revision := 1; x.report.status := -1; x.report.outcome := Pending;
+        x.alive := TRUE; x.writing := TRUE; x.reading := TRUE;
+        IF count = 0 THEN ClosePipe(x,TRUE) END;
+        IF p.cursor = NIL THEN x.next := x; x.prev := x; p.cursor := x
+        ELSE
+          x.next := p.cursor; x.prev := p.cursor.prev; x.prev.next := x; p.cursor.prev := x
+        END;
+        INC(p.jobs); INC(p.bytes,count+limit); job := x.job
+      END
+    END
+  END
+RETURN rc END Launch;
+
+(** Snapshot a single request, send it, then close input. *)
+PROCEDURE Submit*(VAR p: Supervisor; src: ARRAY OF BYTE; start,count,limit: INTEGER; VAR job: Job): INTEGER;
+RETURN Launch(p,src,start,count,limit,count,job) END Submit;
+
+(** Explicit dialogue mode. Hold the reserved suffix until Resume. *)
+PROCEDURE SubmitPaused*(VAR p: Supervisor; src: ARRAY OF BYTE; start,count,limit,prefix: INTEGER; VAR job: Job): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF (prefix <= 0) OR (prefix >= count) THEN rc := Invalid
+  ELSE rc := Launch(p,src,start,count,limit,prefix,job) END
+RETURN rc END SubmitPaused;
+
+(** Enable the already-owned suffix under a new input revision. *)
+PROCEDURE Resume*(VAR p: Supervisor; j: Job): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  x := Lookup(p,j);
+  IF x = NIL THEN rc := Stale
+  ELSIF ~x.paused OR ~x.writing THEN rc := Busy
+  ELSE x.paused := FALSE; x.gate := x.count; INC(x.revision) END
+RETURN rc END Resume;
+
+(** Sample progress without transferring ownership. *)
+PROCEDURE Status*(VAR p: Supervisor; j: Job; VAR state: Progress): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  x := Lookup(p,j);
+  IF x = NIL THEN rc := Stale
+  ELSE
+    state.sent := x.report.sent; state.received := x.report.received;
+    state.outcome := x.report.outcome; state.status := x.report.status;
+    state.finished := x.finished; state.paused := x.paused & x.writing; state.stopping := x.stopping
+  END
+RETURN rc END Status;
+
+(** Copy only provisional dialogue bytes. Never use this as a success decision. *)
+PROCEDURE Preview*(VAR p: Supervisor; j: Job; offset: INTEGER; VAR dst: ARRAY OF BYTE): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  x := Lookup(p,j);
+  IF x = NIL THEN rc := Stale
+  ELSIF offset < 0 THEN rc := Invalid
+  ELSIF offset > x.report.received-LEN(dst) THEN rc := Pending
+  ELSE Copy(x.output,offset,dst,0,LEN(dst)) END
+RETURN rc END Preview;
+
+PROCEDURE Needed(x: Link; k: INTEGER): BOOLEAN;
+RETURN ((k = Input) & x.writing & ~x.paused) OR ((k = Output) & x.reading) OR
+       ((k = Exit) & x.alive & (x.report.registrationError = 0)) END Needed;
+
+(** Return one unapplied endpoint. Closing a host handle drops its registration. *)
+PROCEDURE Interest*(VAR p: Supervisor; VAR change: Change): INTEGER;
+VAR x: Link; i,k,rc: INTEGER;
+BEGIN
+  rc := Empty; x := p.cursor; i := p.jobs;
+  IF p.session = 0 THEN rc := Closed END;
+  WHILE (i > 0) & (rc = Empty) DO
+    k := Exit;
+    WHILE (k > 0) & (rc = Empty) DO
+      IF Needed(x,k) & ~x.armed[k] THEN
+        change.job := x.job; change.endpoint := k; change.revision := 1;
+        IF k = Input THEN change.revision := x.revision END;
+        rc := Ok
+      END;
+      DEC(k)
+    END;
+    x := x.next; DEC(i)
+  END
+RETURN rc END Interest;
+
+PROCEDURE Current(x: Link; change: Change): BOOLEAN;
+VAR revision: INTEGER;
+BEGIN
+  revision := 1;
+  IF (x # NIL) & (change.endpoint = Input) THEN revision := x.revision END
+RETURN (x # NIL) & (change.revision = revision) & Needed(x,change.endpoint) END Current;
+
+(** Borrow the driver set. Setup failure leaves an owned job requiring Advance. *)
+PROCEDURE Apply*(VAR p: Supervisor; change: Change; VAR set: E.Handle; cookie: INTEGER): INTEGER;
+VAR x: Link; k,rc,err: INTEGER;
+BEGIN
+  x := Lookup(p,change.job); k := change.endpoint;
+  IF ~Current(x,change) OR x.armed[k] THEN rc := Stale
+  ELSIF cookie <= 0 THEN rc := Invalid
+  ELSE
+    IF k = Exit THEN err := E.Add(set,x.child,1,cookie)
+    ELSIF k = Output THEN err := E.Add(set,x.reader,1,cookie)
+    ELSE err := E.Add(set,x.writer,2,cookie); x.set := set END;
+    IF err = 0 THEN x.armed[k] := TRUE
+    ELSE x.report.registrationError := err; Stop(p,x,Unknown); rc := Failed END
+  END
+RETURN rc END Apply;
+
+PROCEDURE Send(VAR p: Supervisor; x: Link; budget: INTEGER);
+VAR i,n,k,rc: INTEGER;
+BEGIN
+  i := x.report.sent MOD PageSize; k := PageSize-i;
+  IF k > x.gate-x.report.sent THEN k := x.gate-x.report.sent END;
+  IF k > budget THEN k := budget END;
+  rc := H.WriteSome(x.writer,x.writePage.data,i,k,n);
+  IF (rc = 0) & (n > 0) & (n <= k) THEN
+    INC(x.report.sent,n);
+    IF i+n = PageSize THEN x.writePage := x.writePage.next END;
+    IF x.report.sent = x.count THEN ClosePipe(x,TRUE)
+    ELSIF x.report.sent = x.gate THEN
+      IF E.Remove(x.set,x.writer) = 0 THEN x.armed[Input] := FALSE; x.paused := TRUE
+      ELSE Stop(p,x,Unknown) END
+    END
+  ELSIF rc # Again THEN Stop(p,x,Unknown) END
+END Send;
+
+PROCEDURE Receive(VAR p: Supervisor; x: Link; budget: INTEGER);
+VAR i,n,k,rc: INTEGER; extra: ARRAY 1 OF BYTE;
+BEGIN
+  i := x.report.received MOD PageSize; k := PageSize-i;
+  IF k > x.limit-x.report.received THEN k := x.limit-x.report.received END;
+  IF k > budget THEN k := budget END;
+  IF k = 0 THEN rc := H.ReadSome(x.reader,extra,0,1,n)
+  ELSE rc := H.ReadSome(x.reader,x.readPage.data,i,k,n) END;
+  IF rc = End THEN x.report.eof := TRUE; ClosePipe(x,FALSE)
+  ELSIF (rc = 0) & (k = 0) THEN Stop(p,x,TooLarge)
+  ELSIF (rc = 0) & (n > 0) & (n <= k) THEN
+    INC(x.report.received,n);
+    IF i+n = PageSize THEN x.readPage := x.readPage.next END
+  ELSIF rc # Again THEN Stop(p,x,Unknown) END
+END Receive;
+
+PROCEDURE AdvanceOne(VAR p: Supervisor; x: Link);
+VAR rc: INTEGER;
+BEGIN
+  IF x.alive THEN
+    Escalate(x,p.now);
+    rc := H.Reap(x.child,x.report.status);
+    IF rc = 0 THEN
+      x.alive := FALSE; x.armed[Exit] := FALSE; INC(p.reaped); ClosePipe(x,TRUE)
+    ELSIF rc # Again THEN x.report.cleanup := rc; Stop(p,x,Unknown) END
+  END;
+  IF ~x.alive & ~x.reading & ~x.writing & ~x.finished THEN
+    IF ~x.stopping THEN
+      IF ~x.bad & x.report.eof & (x.report.status = 0) & (x.report.sent = x.count) THEN
+        x.report.outcome := Ok
+      ELSE x.report.outcome := Unknown END
+    END;
+    x.finished := TRUE
+  END
+END AdvanceOne;
+
+(** Handle one validated notification with at most one bounded pipe transfer. *)
+PROCEDURE Service*(VAR p: Supervisor; change: Change; now,budget: INTEGER): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  x := Lookup(p,change.job);
+  IF ~Current(x,change) OR ~x.armed[change.endpoint] THEN rc := Stale
+  ELSIF (now < p.now) OR (budget <= 0) THEN rc := Invalid
+  ELSE
+    p.now := now;
+    IF change.endpoint = Input THEN Send(p,x,budget)
+    ELSIF change.endpoint = Output THEN Receive(p,x,budget) END;
+    AdvanceOne(p,x)
+  END
+RETURN rc END Service;
+
+(** Advance at most budget entries round-robin, including children without a watch. *)
+PROCEDURE Advance*(VAR p: Supervisor; now,budget: INTEGER): INTEGER;
+VAR rc,i: INTEGER;
+BEGIN
+  IF p.session = 0 THEN rc := Closed
+  ELSIF (now < p.now) OR (budget <= 0) THEN rc := Invalid
+  ELSE
+    p.now := now;
+    WHILE (i < p.jobs) & (i < budget) DO
+      AdvanceOne(p,p.cursor); p.cursor := p.cursor.next; INC(i)
+    END
+  END
+RETURN rc END Advance;
+
+(** Request termination once. Neither signal releases a process slot. *)
+PROCEDURE Cancel*(VAR p: Supervisor; j: Job; now: INTEGER): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  x := Lookup(p,j);
+  IF x = NIL THEN rc := Stale
+  ELSIF now < p.now THEN rc := Invalid
+  ELSIF x.finished THEN rc := Busy
+  ELSE p.now := now; Stop(p,x,Cancelled) END
+RETURN rc END Cancel;
+
+(** Count ownership and compute the next escalation deadline without polling. *)
+PROCEDURE Inspect*(VAR p: Supervisor; now: INTEGER; VAR state: State): INTEGER;
+VAR x: Link; i,rc: INTEGER; s: State; change: Change;
+BEGIN
+  IF p.session = 0 THEN rc := Closed
+  ELSIF now < p.now THEN rc := Invalid
+  ELSE
+    s.deadline := Never; s.reaped := p.reaped; s.bytes := p.bytes; s.jobs := p.jobs;
+    s.immediate := Interest(p,change) = Ok;
+    x := p.cursor;
+    FOR i := 1 TO p.jobs DO
+      IF x.finished THEN INC(s.retained) END;
+      IF x.writing THEN INC(s.pipes) END;
+      IF x.reading THEN INC(s.pipes) END;
+      IF x.alive THEN
+        INC(s.children);
+        (* A rejected exit watch cannot wake the owner. Request a nonblocking reap turn. *)
+        IF x.report.registrationError # 0 THEN s.immediate := TRUE END;
+        IF x.stopping & ~x.report.escalated & ((s.deadline = Never) OR (x.due < s.deadline)) THEN s.deadline := x.due END
+      END;
+      x := x.next
+    END;
+    IF (s.deadline # Never) & (now >= s.deadline) THEN s.immediate := TRUE END;
+    state := s
+  END
+RETURN rc END Inspect;
+
+PROCEDURE Retire(VAR p: Supervisor; x: Link);
+BEGIN
+  IF p.jobs = 1 THEN p.cursor := NIL
+  ELSE
+    IF p.cursor = x THEN p.cursor := x.next END;
+    x.prev.next := x.next; x.next.prev := x.prev
+  END;
+  DEC(p.jobs); DEC(p.bytes,x.count+x.limit);
+  Drop(x.input); Drop(x.output); FREE(x)
+END Retire;
+
+(** Collect a terminal receipt. Only successful output is copied. Short output may retry. *)
+PROCEDURE Take*(VAR p: Supervisor; j: Job; VAR dst: ARRAY OF BYTE; start,count: INTEGER;
+                VAR report: Receipt): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  x := Lookup(p,j);
+  IF x = NIL THEN rc := Stale
+  ELSIF (start < 0) OR (start > LEN(dst)) OR (count < 0) OR (count > LEN(dst)-start) THEN rc := Invalid
+  ELSIF ~x.finished THEN rc := Pending
+  ELSIF (x.report.outcome = Ok) & (x.report.received > count) THEN rc := NoSpace
+  ELSE
+    IF x.report.outcome = Ok THEN Copy(x.output,0,dst,start,x.report.received) END;
+    report := x.report; Retire(p,x)
+  END
+RETURN rc END Take;
+
+(** Return credit for a settled unwanted job. *)
+PROCEDURE Discard*(VAR p: Supervisor; j: Job): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  x := Lookup(p,j);
+  IF x = NIL THEN rc := Stale ELSIF ~x.finished THEN rc := Pending ELSE Retire(p,x) END
+RETURN rc END Discard;
+
+(** Stop admission and request termination of every remaining child. *)
+PROCEDURE Shutdown*(VAR p: Supervisor; now: INTEGER): INTEGER;
+VAR i,rc: INTEGER; x: Link;
+BEGIN
+  IF p.session = 0 THEN rc := Closed
+  ELSIF now < p.now THEN rc := Invalid
+  ELSE
+    p.now := now; p.closing := TRUE; x := p.cursor;
+    FOR i := 1 TO p.jobs DO Stop(p,x,Cancelled); x := x.next END
+  END
+RETURN rc END Shutdown;
+
+(** Refuse to abandon either a child or a retained receipt. *)
+PROCEDURE Close*(VAR p: Supervisor): INTEGER;
+VAR rc: INTEGER; blank: Supervisor;
+BEGIN
+  IF p.session = 0 THEN rc := Closed
+  ELSIF ~p.closing OR (p.jobs # 0) THEN rc := Busy
+  ELSE p := blank END
+RETURN rc END Close;
+END Workers.Pool.
